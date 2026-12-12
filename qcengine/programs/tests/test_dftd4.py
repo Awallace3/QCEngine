@@ -10,7 +10,67 @@ import pytest
 import qcelemental as qcel
 
 import qcengine as qcng
+from qcengine.programs.empirical_dispersion_resources import from_arrays
 from qcengine.testing import checkver_and_convert, from_v2, schema_versions, uusing
+
+
+@pytest.mark.parametrize(
+    "name,s8,a1,a2",
+    [
+        ("sapt0", 0.8306, 0.7063, 1.1238),
+        ("sapt0-d4(s)", 0.8306, 0.7063, 1.1238),
+        ("hf", 0.8306, 0.7063, 1.1238),
+        ("sapt0-d4(i)", 0.5606, 0.6553, 1.0645),
+    ],
+)
+def test_sapt_d4_parameters(name, s8, a1, a2):
+    result = from_arrays(name_hint=name, level_hint="d4bj2b")
+    assert result["dashlevel"] == "d4bjeeqtwo"
+    params = result["dashparams"]
+    assert (params["s6"], params["s8"], params["a1"], params["a2"], params["s9"]) == (1.0, s8, a1, a2, 0.0)
+    assert from_arrays(name_hint=result["fctldash"]) == result
+
+
+@uusing("dftd4")
+def test_hf_d4_parameters():
+    result = from_arrays(name_hint="hf-d4")
+    assert result["dashlevel"] == "d4bjeeqatm"
+    p = result["dashparams"]
+    assert (p["s6"], p["s8"], p["a1"], p["a2"], p["s9"]) == (1.0, 1.61679827, 0.44959224, 3.35743605, 1.0)
+
+
+@uusing("dftd4")
+@pytest.mark.parametrize(
+    "name,keywords,energy",
+    [
+        ("sapt0-d4(s)", {}, -0.0103225066044),
+        ("hf-d4bj2b", {}, -0.0103225066044),
+        ("sapt0-d4(i)", {}, -0.0125630509146),
+        ("sapt0-d4(i)", {"params_tweaks": {"a1": 0.5}}, -0.0339326158310),
+    ],
+)
+def test_sapt_d4_named_two_body(name, keywords, energy):
+    # Ion43 anions8: full dimer energies from DFT-D4 with explicit fitted
+    # coefficients, before any monomer subtraction or pair selection.
+    mol = qcel.models.v2.Molecule.from_data(
+        """-1 1
+        Cl -1.08432469784666 -0.37737497005140  0.80154746743157
+        H  -0.91892476195686  0.27674121818753 -0.59444772174478
+        Cl -0.75489014031300  0.93320944037473 -1.99831452776529
+        units angstrom"""
+    )
+    inp = qcel.models.v2.AtomicInput(
+        molecule=mol,
+        specification={
+            "driver": "energy",
+            "model": {"method": name},
+            "keywords": {"level_hint": "d4bj2b", **keywords},
+        },
+    )
+    result = qcng.compute(inp, "dftd4", return_version=2, raise_error=True)
+    assert result.return_result == pytest.approx(energy, abs=1.0e-10)
+    resolved = result.input_data.specification.extras["info"]
+    assert resolved["dashparams"] == result.input_data.specification.keywords["params_tweaks"]
 
 
 @uusing("dftd4")

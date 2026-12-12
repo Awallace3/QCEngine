@@ -930,9 +930,9 @@ dashcoeff = {
             "sapt0": {
                 "params": {
                     "s6": 1.000,
-                    "s8": 0.738,
-                    "a1": 0.095,
-                    "a2": 3.637,
+                    "s8": 0.8306,
+                    "a1": 0.7063,
+                    "a2": 1.1238,
                     "s9": 0.0,
                     "alp": 16.0,
                     "ga": 3.0,
@@ -940,7 +940,7 @@ dashcoeff = {
                     "wf": 6.0,
                 },
                 "citation": "    Wallace, A. M.; Sherrill, C. D., J. Chem. Phys., 161, 114115, 2024\n",
-            },  # AMW 7/25, 8298 -D3MBJ datset Total aDZ MAE 0.40 kcal/mol,
+            },  # SAPT0_adz_3_IE_2B, not the adjacent _2B_D3 fit
             # These "sapt0" energies have unphysical asymptotic behavior for
             # supermolecular interaction energies due to changing C6's in the
             # dimer vs monomers. It is recommended that users use the
@@ -960,20 +960,6 @@ dashcoeff = {
                 },
                 "citation": "    Wallace, A. M.; Sherrill, C. D., J. Chem. Phys., 161, 114115, 2024\n",
             },  # AMW 3/26, 8298 -D3MBJ datset Total aDZ MAE 0.36 kcal/mol
-            "hf": {
-                "params": {
-                    "a1": 0.095,
-                    "a2": 3.637,
-                    "s6": 1.000,
-                    "s8": 0.738,
-                    "s9": 0.0,
-                    "alp": 16.0,
-                    "ga": 3.0,
-                    "gc": 2.0,
-                    "wf": 6.0,
-                },
-                "citation": "    Wallace, A. M.; Sherrill, C. D., J. Chem. Phys., 161, 114115, 2024\n",
-            },  # AMW 7/25
             "sapt(pbe0)(s)": {
                 "params": {
                     "s6": 1.0,
@@ -1033,6 +1019,11 @@ dashcoeff = {
         },
     },
 }
+
+# The legacy HF *two-body* name denotes the SAPT0 supermolecular fit.
+# Ordinary HF-D4 uses d4bjeeqatm and retains the standard Grimme parameters.
+for alias in ("hf", "sapt0-d4(s)"):
+    dashcoeff["d4bjeeqtwo"]["definitions"][alias] = copy.deepcopy(dashcoeff["d4bjeeqtwo"]["definitions"]["sapt0"])
 
 try:
     from dftd4 import __version__ as d4_version

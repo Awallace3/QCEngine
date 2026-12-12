@@ -75,15 +75,17 @@ class DFTD4Harness(ProgramHarness):
             input_data["specification"]["model"]["method"] = method
         qcvkey = method.upper() if method is not None else None
 
-        # send `from_arrays` the dftd4 behavior of functional specification overrides explicit parameters specification
-        # * differs from dftd4 harness behavior where parameters extend or override functional
-        # * stash the resolved plan in extras or, if errored, leave it for the proper dftd4 api to reject
-        param_tweaks = None if method else input_model.specification.keywords.get("params_tweaks", None)
+        # Native functionals are handled by DFT-D4. For QCEngine's own two-body
+        # fits, resolve any overrides here so the plan and calculation agree.
+        keywords = input_data["specification"]["keywords"]
+        level_hint = keywords.get("level_hint")
+        level = get_dispersion_aliases().get((level_hint or method.rsplit("-", 1)[-1]).lower())
+        param_tweaks = keywords.get("params_tweaks") if not method or level == "d4bjeeqtwo" else None
         try:
             planinfo = from_arrays(
                 verbose=1,
                 name_hint=method,
-                level_hint=input_model.specification.keywords.get("level_hint", None),
+                level_hint=level_hint,
                 param_tweaks=param_tweaks,
                 dashcoeff_supplement=input_model.specification.keywords.get("dashcoeff_supplement", None),
             )
@@ -91,6 +93,10 @@ class DFTD4Harness(ProgramHarness):
             pass
         else:
             input_data["specification"]["extras"]["info"] = planinfo
+            # The native D4 database doesn't know the SAPT fits. Passing only
+            # the stripped legacy "hf" name would even select HF-D4+ATM.
+            if planinfo["dashlevel"] == "d4bjeeqtwo":
+                keywords["params_tweaks"] = planinfo["dashparams"]
 
         # strip dispersion level from method
         for alias, d4 in get_dispersion_aliases().items():
@@ -99,7 +105,6 @@ class DFTD4Harness(ProgramHarness):
                 input_data["specification"]["model"]["method"] = method
 
         # consolidate dispersion level aliases
-        level_hint = input_model.specification.keywords.get("level_hint", None)
         if level_hint and get_dispersion_aliases()[level_hint.lower()] in ["d4bjeeqatm", "d4bjeeqtwo"]:
             level_hint = "d4"
             input_data["specification"]["keywords"]["level_hint"] = level_hint
