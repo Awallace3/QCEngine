@@ -930,9 +930,9 @@ dashcoeff = {
             "sapt0": {
                 "params": {
                     "s6": 1.000,
-                    "s8": 0.738,
-                    "a1": 0.095,
-                    "a2": 3.637,
+                    "s8": 0.8306,
+                    "a1": 0.7063,
+                    "a2": 1.1238,
                     "s9": 0.0,
                     "alp": 16.0,
                     "ga": 3.0,
@@ -940,7 +940,7 @@ dashcoeff = {
                     "wf": 6.0,
                 },
                 "citation": "    Wallace, A. M.; Sherrill, C. D., J. Chem. Phys., 161, 114115, 2024\n",
-            },  # AMW 7/25, 8298 -D3MBJ datset Total aDZ MAE 0.40 kcal/mol,
+            },  # SAPT0-D4(S)/aug-cc-pVDZ
             # These "sapt0" energies have unphysical asymptotic behavior for
             # supermolecular interaction energies due to changing C6's in the
             # dimer vs monomers. It is recommended that users use the
@@ -1033,6 +1033,8 @@ dashcoeff = {
         },
     },
 }
+
+dashcoeff["d4bjeeqtwo"]["definitions"]["sapt0-d4(s)"] = copy.deepcopy(dashcoeff["d4bjeeqtwo"]["definitions"]["sapt0"])
 
 try:
     from dftd4 import __version__ as d4_version
