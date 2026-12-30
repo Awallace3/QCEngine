@@ -253,8 +253,8 @@ def compute_batch(
 ) -> List[Union["BaseModel", "FailedOperation", Dict[str, Any]]]:
     """Executes a single CMS program on many QCSchema inputs in the current process.
 
-    Harnesses that opt in (see :attr:`~qcengine.programs.ProgramHarness.max_batch_size`) receive compatible inputs
-    together. Everything else, including every procedure, runs through :func:`compute` one input at a time.
+    Harnesses that opt in (see :attr:`~qcengine.programs.ProgramHarness.default_batch_size`) receive compatible
+    inputs together. Everything else, including every procedure, runs through :func:`compute` one input at a time.
 
     Parameters
     ----------
@@ -275,7 +275,9 @@ def compute_batch(
     return_version
         The schema version to return. If -1, the version of each input is used.
     max_batch_size
-        Lowers the harness's own limit on how many inputs it receives together. Use 1 to disable native batching.
+        Most inputs that the harness receives together. By default, the harness's own ``default_batch_size``, which may
+        be exceeded here. More inputs generally need more memory. Use 1 to disable native batching. Harnesses without
+        native batching always receive one input at a time.
 
     Returns
     -------
@@ -360,8 +362,8 @@ def _plan_native_batches(
     except Exception:
         return None, []
 
-    limit = min(executor.max_batch_size, max_batch_size or executor.max_batch_size)
-    if limit < 2:
+    limit = max_batch_size or executor.default_batch_size
+    if executor.default_batch_size < 2 or limit < 2:  # harness hasn't opted in, or caller has opted out
         return executor, []
 
     groups = {}

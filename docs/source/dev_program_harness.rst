@@ -86,7 +86,7 @@ This guide is a coarse path through adding a new program harness.
 
 #. If your code can run several inputs together more cheaply than apart
    (e.g., a vectorized model or an expensive startup), consider native batching. Set
-   ``max_batch_size`` in ``_defaults`` and implement ``def compute_batch``, which returns one
+   ``default_batch_size`` in ``_defaults`` and implement ``def compute_batch``, which returns one
    entry per input, in order. Return an exception instance as the entry for an input that fails.
    Inputs arrive together if ``def batch_key`` gives them the same label, by
    default if their specifications are identical. See the ORB harness for an example.

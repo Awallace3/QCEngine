@@ -27,7 +27,7 @@ class ToyHarness(qcng.programs.ProgramHarness):
         "thread_parallel": False,
         "node_parallel": False,
         "managed_memory": False,
-        "max_batch_size": 4,
+        "default_batch_size": 4,
     }
     dispatches: list = []
     configs: list = []
@@ -118,13 +118,23 @@ def test_order_and_dispatch(toy):
         assert r.provenance.wall_time * size == pytest.approx(r.provenance.batch_wall_time)
 
 
-@pytest.mark.parametrize("max_batch_size, ncall", [(None, 2), (2, 3), (3, 2), (1, 5), (100, 2)])
-def test_caller_limit(toy, max_batch_size, ncall):
-    ret = qcng.compute_batch([make_input(i) for i in range(5)], "toybatch", max_batch_size=max_batch_size)
+@pytest.mark.parametrize(
+    "kwargs, dispatches",
+    [
+        pytest.param({}, [4, 4, 2], id="omitted"),
+        pytest.param({"max_batch_size": None}, [4, 4, 2], id="none"),
+        pytest.param({"max_batch_size": 3}, [3, 3, 3, 1], id="below default"),
+        pytest.param({"max_batch_size": 6}, [6, 4], id="above default"),
+        pytest.param({"max_batch_size": 100}, [10], id="above input count"),
+        pytest.param({"max_batch_size": 1}, [1] * 10, id="scalar"),
+    ],
+)
+def test_batch_size(toy, kwargs, dispatches):
+    """The harness's default is a recommendation that the caller may override in either direction"""
+    ret = qcng.compute_batch([make_input(i) for i in range(10)], "toybatch", **kwargs)
 
-    assert len(toy.dispatches) == ncall
-    assert max(map(len, toy.dispatches)) <= min(4, max_batch_size or 4)
-    assert [r.return_result for r in ret] == [energy(i) for i in range(5)]
+    assert [len(ids) for ids in toy.dispatches] == dispatches
+    assert [r.return_result for r in ret] == [energy(i) for i in range(10)]
 
 
 def test_empty_and_singleton(toy):
@@ -136,13 +146,30 @@ def test_empty_and_singleton(toy):
     assert "batch_size" not in ret.provenance.model_dump()  # took the scalar path
 
 
-def test_scalar_fallback(toy):
-    """A harness that doesn't opt in is run one input at a time"""
-    toy.max_batch_size = 1
-    ret = qcng.compute_batch([make_input(i) for i in range(3)], "toybatch")
+@pytest.mark.parametrize("max_batch_size", [None, 1, 2, 100])
+def test_scalar_only_harness(max_batch_size):
+    """A harness that doesn't opt in gets one input at a time, no matter what the caller asks for"""
 
-    assert toy.dispatches == [["0"], ["1"], ["2"]]
+    class ScalarHarness(qcng.programs.ProgramHarness):
+        _defaults = {k: v for k, v in ToyHarness._defaults.items() if k != "default_batch_size"} | {"name": "toyscalar"}
+        dispatches: list = []
+        found = staticmethod(ToyHarness.found)
+
+        def compute(self, input_data, config):
+            self.dispatches.append(input_data.id)
+            return ToyHarness.evaluate(self, input_data)
+
+    harness = ScalarHarness(dispatches=[])
+    qcng.register_program(harness)
+    try:
+        ret = qcng.compute_batch([make_input(i) for i in range(3)], "toyscalar", max_batch_size=max_batch_size)
+    finally:
+        qcng.unregister_program("toyscalar")
+
+    assert harness.default_batch_size == 1
+    assert harness.dispatches == ["0", "1", "2"]
     assert [r.return_result for r in ret] == [energy(i) for i in range(3)]
+    assert not any("batch_size" in r.provenance.model_dump() for r in ret)
 
 
 def test_procedure_fallback(monkeypatch):
@@ -366,3 +393,17 @@ def test_orb(model):
         assert b.input_data.id == s.input_data.id
         assert b.properties.return_energy == pytest.approx(s.properties.return_energy, abs=1e-5)
         assert np.allclose(b.return_result, s.return_result, atol=1e-5)
+
+
+@uusing("orb")
+@pytest.mark.parametrize(
+    "max_batch_size, reported",
+    [(None, [16] * 16 + [2] * 2), (6, [6] * 18), (32, [18] * 18), (1, [None] * 18)],
+)
+def test_orb_batch_size(max_batch_size, reported):
+    spec = {"driver": "energy", "model": {"method": "orb-v3-direct-omol"}, "keywords": {"device": "cpu"}}
+    inputs = [{**make_input(0.4 + 0.1 * i), "specification": spec} for i in range(18)]
+    ret = qcng.compute_batch(inputs, "orb", raise_error=True, max_batch_size=max_batch_size)
+
+    assert [r.provenance.model_dump().get("batch_size") for r in ret] == reported
+    assert [r.input_data.id for r in ret] == [inp["id"] for inp in inputs]

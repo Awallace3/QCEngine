@@ -26,8 +26,8 @@ class ProgramHarness(BaseModel, abc.ABC):
     node_parallel: bool
     managed_memory: bool
     extras: Optional[Dict[str, Any]] = None
-    max_batch_size: int = 1
-    """Most inputs that `compute_batch` accepts at once. The default opts out of native batching."""
+    default_batch_size: int = 1
+    """Recommended number of inputs for `compute_batch` to take at once. The default opts out of native batching."""
 
     model_config = ConfigDict(
         frozen=True,
@@ -57,11 +57,12 @@ class ProgramHarness(BaseModel, abc.ABC):
     ) -> List[Union["AtomicResult", "FailedOperation", Exception]]:
         """Optional method to compute several inputs together, called by qcng.compute_batch()
 
-        To opt in, implement this method and set ``max_batch_size`` above 1. How the inputs are run is up to the
+        To opt in, implement this method and set ``default_batch_size`` above 1. How the inputs are run is up to the
         harness, e.g., vectorized or in sequence with shared setup, so long as it stays within ``config``.
 
         Note:
-            * ``inputs`` has 2 to ``max_batch_size`` members, all with the same :meth:`batch_key` and ``config``.
+            * ``inputs`` has at least 2 members, all with the same :meth:`batch_key` and ``config``. There are at most
+              ``default_batch_size`` unless the caller asks for more. Split them here if there is a hard limit.
             * Return one entry per input, in order. Each entry may be anything that :meth:`compute` could return or,
               rather than raise, an exception instance. Results must have the ``input_data`` they were computed from.
             * Raise only if no member can be salvaged; all are then reported as failed and are not rerun, except that

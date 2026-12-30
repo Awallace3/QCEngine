@@ -74,10 +74,14 @@ There is always one result or ``FailedOperation`` per input, in order, equivalen
 the numerical precision of the program. Inputs may differ in every respect, including specification and schema version.
 All run in the current process, one batch after another, with ``task_config`` as the budget for the whole call.
 
-Programs with native batching receive compatible inputs together, up to the limit given by
-``qcng.get_program("orb").max_batch_size``. Lower the limit with the ``max_batch_size`` argument, for example, if large
-molecules run out of memory. The limit is 1 for programs without native batching, and ``compute_batch`` then runs
-``compute`` on each input. That saves repeated startup only for programs that QCEngine runs within its own process.
+Programs with native batching receive compatible inputs together. How many at a time defaults to a recommendation,
+``qcng.get_program("orb").default_batch_size``. Set the ``max_batch_size`` argument to go below or above it. Larger
+batches may be faster but need more memory, in proportion to the size of the molecules, and running out of memory fails
+the whole batch. They may also change results slightly. For ORB, see the precision note in its harness.
+
+For programs without native batching, ``default_batch_size`` is 1, and ``compute_batch`` runs ``compute`` on each input
+regardless of ``max_batch_size``. That saves repeated startup only for programs that QCEngine runs within its own
+process.
 
 If a native batch as a whole fails, all of its inputs are returned as ``FailedOperation``, and none are rerun. Resubmit
 them with ``max_batch_size=1`` to isolate a problem input.

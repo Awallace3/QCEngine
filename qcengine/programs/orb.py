@@ -24,7 +24,7 @@ class ORBHarness(ProgramHarness):
         "thread_parallel": False,
         "node_parallel": False,
         "managed_memory": False,
-        "max_batch_size": 16,  # gives most of the gain on both CPU and GPU
+        "default_batch_size": 16,  # gives most of the gain on both CPU and GPU
     }
 
     version_cache: Dict[str, str] = {}

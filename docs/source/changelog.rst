@@ -50,12 +50,12 @@ New Features
 ++++++++++++
 - Add ``qcng.compute_batch`` to run many inputs in one process and return one ordered
   result or ``FailedOperation`` for each. Harnesses may opt in to receiving compatible inputs
-  together through ``max_batch_size``, ``batch_key``, and ``compute_batch``. Others are run
+  together through ``default_batch_size``, ``batch_key``, and ``compute_batch``. Others are run
   one input at a time.
 
 Enhancements
 ++++++++++++
-- ORB -- Evaluate up to 16 molecules per model call through ``qcng.compute_batch``.
+- ORB -- Evaluate molecules together through ``qcng.compute_batch``, by default 16 at a time.
 
 
 .. _`sec:cl0520`:
