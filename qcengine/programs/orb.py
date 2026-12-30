@@ -100,21 +100,18 @@ class ORBHarness(ProgramHarness):
         from ase import Atoms
 
         # the omol models are charge/spin conditioned and require both together in atoms.info
-        graphs = [
-            adapter.from_ase_atoms(
-                Atoms(
-                    numbers=input_data.molecule.atomic_numbers,
-                    positions=input_data.molecule.geometry * ureg.conversion_factor("bohr", "angstrom"),
-                    info={
-                        "charge": input_data.molecule.molecular_charge,
-                        "spin": input_data.molecule.molecular_multiplicity,
-                    },
-                ),
-                device=device,
+        atoms = [
+            Atoms(
+                numbers=input_data.molecule.atomic_numbers,
+                positions=input_data.molecule.geometry * ureg.conversion_factor("bohr", "angstrom"),
+                info={
+                    "charge": input_data.molecule.molecular_charge,
+                    "spin": input_data.molecule.molecular_multiplicity,
+                },
             )
             for input_data in inputs
         ]
-        batch = adapter.batch(graphs)
+        batch = adapter.from_ase_atoms_list(atoms, device=device)
         out = model.predict(batch)
 
         # conservative regressors name their outputs on the model (and may suffix a level of
