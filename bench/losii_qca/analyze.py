@@ -95,6 +95,39 @@ def pair(ref, x, rng):
             "over_1e-9": len(big), "iteration_mismatch": sum(a[o]["iters"] != b[o]["iters"] for o in shared)}
 
 
+def replay(rows, window, poll, slots=3):
+    """Completed count if the same records, in the same order with the same wall times, were claimed on a `poll`-second cycle.
+
+    Model of ComputeManager._request_new_tasks: every poll claims `slots` (3 x max_workers) minus the unfinished tasks it holds.
+    The first claim is placed at the observed first start.  Poll duration and jitter are ignored, so this is an estimate.
+    """
+    walls = [r["wall"] for r in rows if r["wall"] is not None]
+    now, free, ends, claimed = rows[0]["t_start"], rows[0]["t_start"], [], 0
+    while now < window and claimed < len(walls):
+        for _ in range(slots - sum(e > now for e in ends[-slots:])):
+            if claimed < len(walls):
+                free = max(free, now) + walls[claimed]
+                ends.append(free)
+                claimed += 1
+        now += poll
+    return {"n": sum(e <= window for e in ends), "ran_out_of_observed_records": claimed == len(walls) and ends[-1] < window - poll}
+
+
+def break_even(ref, x):
+    """Startup saving S per record -> longest reused-worker record time that still gives a chosen speedup: (w + S) / w >= g  <=>  w <= S / (g - 1)."""
+    a, b = ({r["ordinal"]: r for r in rows if r["counted"]} for rows in (ref, x))
+    shared = sorted(set(a) & set(b))
+    wa, wb = (np.array([d[o]["wall"] for o in shared]) for d in (a, b))
+    S = float((wa - wb).mean())
+    ahead = [b[o]["t_end"] < a[o]["t_end"] for o in shared]
+    behind = [i for i, v in enumerate(ahead) if not v]
+    out = {"mean_saving_s": S, "mean_wall_x_s": float(wb.mean()), "max_wall_x_for_1.20_s": S / 0.20 if S > 0 else None, "max_wall_x_for_1.05_s": S / 0.05 if S > 0 else None,
+           "ahead_for_good_from_record": (shared[behind[-1] + 1] if behind[-1] + 1 < len(shared) else None) if behind else shared[0]}
+    if len(shared) > 10 and np.ptp(wb) > 0:   # a slope near 0 means the saving is a fixed cost, which the two limits above assume
+        out["saving_slope_vs_wall_x"] = float(np.polyfit(wb, wa - wb, 1)[0])
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results", type=Path)
@@ -109,9 +142,13 @@ def main():
         s, rows = load(d, root)
         arms.append(s)
         allrows[s["rep"], s["arm"]] = rows
+        s["poll_replay"] = {f"{p}s": replay(rows, s["window"], p) for p in (2, 5, 10, 30)}
     rng = np.random.default_rng(20261230)
     pairs = {f"{rep}:{x}/{ref}": pair(allrows[rep, ref], allrows[rep, x], rng) for rep in sorted({r for r, _ in allrows}) for ref, x in (("A", "B"), ("A", "C"), ("B", "C"))
              if (rep, ref) in allrows and (rep, x) in allrows}
+    for k, p in pairs.items():
+        rep, x, ref = k.split(":")[0], k[-3], k[-1]
+        p["break_even"] = break_even(allrows[rep, ref], allrows[rep, x])
     pooled = {}
     for cmp_ in ("B/A", "C/A", "C/B"):
         r = np.log([p["count_ratio"] for k, p in pairs.items() if k.endswith(cmp_) and not k.startswith("pre")])
