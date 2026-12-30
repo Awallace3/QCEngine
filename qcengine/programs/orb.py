@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, ClassVar, Dict
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List
 
 from qcelemental.models.v2 import AtomicResult, Provenance
 from qcelemental.util import safe_version, which_import
@@ -24,6 +24,7 @@ class ORBHarness(ProgramHarness):
         "thread_parallel": False,
         "node_parallel": False,
         "managed_memory": False,
+        "max_batch_size": 16,  # throughput on CPU levels off by here
     }
 
     version_cache: Dict[str, str] = {}
@@ -77,38 +78,61 @@ class ORBHarness(ProgramHarness):
         self._CACHE[key] = pretrained.ORB_PRETRAINED_MODELS[key[0]](device=device)
         return self._CACHE[key]
 
-    def compute(self, input_data: "AtomicInput", config: "TaskConfig"):
+    def compute(self, input_data: "AtomicInput", config: "TaskConfig") -> "AtomicResult":
+        return self.compute_batch([input_data], config)[0]
+
+    def compute_batch(self, inputs: List["AtomicInput"], config: "TaskConfig") -> List["AtomicResult"]:
+        """Evaluate molecules in one model call. All ``inputs`` have the same specification; see `batch_key`."""
         self.found(raise_error=True)
 
         from qcengine.units import ureg
 
-        method = input_data.specification.model.method
-        device = self.resolve_device(input_data.specification.keywords)
+        specification = inputs[0].specification
+        method = specification.model.method
+        device = self.resolve_device(specification.keywords)
         model, adapter = self.load_model(name=method, device=device)
 
-        if input_data.specification.driver not in ["energy", "gradient"]:
+        if specification.driver not in ["energy", "gradient"]:
             raise InputError(
-                f"ORB can only compute energy and gradient driver methods. Requested {input_data.specification.driver} not supported."
+                f"ORB can only compute energy and gradient driver methods. Requested {specification.driver} not supported."
             )
 
         from ase import Atoms
 
         # the omol models are charge/spin conditioned and require both together in atoms.info
-        atoms = Atoms(
-            numbers=input_data.molecule.atomic_numbers,
-            positions=input_data.molecule.geometry * ureg.conversion_factor("bohr", "angstrom"),
-            info={
-                "charge": input_data.molecule.molecular_charge,
-                "spin": input_data.molecule.molecular_multiplicity,
-            },
-        )
-        batch = adapter.batch([adapter.from_ase_atoms(atoms, device=device)])
+        graphs = [
+            adapter.from_ase_atoms(
+                Atoms(
+                    numbers=input_data.molecule.atomic_numbers,
+                    positions=input_data.molecule.geometry * ureg.conversion_factor("bohr", "angstrom"),
+                    info={
+                        "charge": input_data.molecule.molecular_charge,
+                        "spin": input_data.molecule.molecular_multiplicity,
+                    },
+                ),
+                device=device,
+            )
+            for input_data in inputs
+        ]
+        batch = adapter.batch(graphs)
         out = model.predict(batch)
 
         # conservative regressors name their outputs on the model (and may suffix a level of
         # theory); direct regressors just key on the head names
-        energy = out[getattr(model, "energy_name", "energy")].item()
+        energies = out[getattr(model, "energy_name", "energy")].reshape(-1).tolist()
         forces = out[getattr(model, "grad_forces_name", "forces")].detach().cpu().numpy()
+
+        results = []
+        start = 0
+        for input_data, energy in zip(inputs, energies):
+            stop = start + len(input_data.molecule.atomic_numbers)
+            results.append(self._build_result(input_data, energy, forces[start:stop], device))
+            start = stop
+        return results
+
+    def _build_result(self, input_data: "AtomicInput", energy: float, forces, device: str) -> "AtomicResult":
+        """Package a prediction (eV, eV/angstrom) for one molecule."""
+        from qcengine.units import ureg
 
         ret_data = {
             "input_data": input_data,

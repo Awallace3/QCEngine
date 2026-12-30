@@ -9,7 +9,7 @@ del version
 
 # isort: off
 from . import config, exceptions
-from .compute import compute, compute_procedure
+from .compute import compute, compute_batch, compute_procedure
 from .config import get_config
 from .extras import get_information
 from .mdi_server import MDIServer

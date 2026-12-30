@@ -39,6 +39,25 @@ Changelog
 .. * `git push upstream --atomic v0.50.1 master`
 
 
+.. _`sec:cl0530`:
+
+v0.53.0 / 2026-MM-DD (Unreleased)
+---------------------------------
+
+:docs:`v0.53.0` for current. :docs:`v0.34.1` for QCSchema v1.
+
+New Features
+++++++++++++
+- Add ``qcng.compute_batch`` to run many inputs in one process and return one ordered
+  result or ``FailedOperation`` for each. Harnesses may opt in to receiving compatible inputs
+  together through ``max_batch_size``, ``batch_key``, and ``compute_batch``. Others are run
+  one input at a time.
+
+Enhancements
+++++++++++++
+- ORB -- Evaluate up to 16 molecules per model call through ``qcng.compute_batch``.
+
+
 .. _`sec:cl0520`:
 
 v0.52.0 / 2026-10-16

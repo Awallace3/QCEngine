@@ -4,22 +4,26 @@ Integrates the computes together
 import os
 import sys
 import warnings
-from typing import TYPE_CHECKING, Any, Dict, Optional, Union
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import qcelemental
 
 from .config import get_config
-from .exceptions import InputError, RandomError
-from .procedures import get_procedure
+from .exceptions import InputError, RandomError, UnknownError
+from .procedures import get_procedure, list_all_procedures
 from .programs import get_program
 from .util import QCEL_V1V2_SHIM_CODE, compute_wrapper, environ_context, handle_output_metadata
 
 if TYPE_CHECKING:
     from pydantic.main import BaseModel
-    from qcelemental.models.v2 import FailedOperation
+    from qcelemental.models.v2 import AtomicInput, FailedOperation
+
+    from .config import TaskConfig
+    from .programs import ProgramHarness
 
 
-__all__ = ["compute", "compute_procedure"]
+__all__ = ["compute", "compute_batch", "compute_procedure"]
 
 
 def _process_failure_and_return(model, return_dict, raise_error):
@@ -234,6 +238,238 @@ def compute(
 
     return handle_output_metadata(
         output_data, metadata, raise_error=raise_error, return_dict=return_dict, convert_version=return_version
+    )
+
+
+def compute_batch(
+    inputs: Iterable[Union[Dict[str, Any], "BaseModel"]],
+    program: str,
+    *,
+    raise_error: bool = False,
+    task_config: Optional[Dict[str, Any]] = None,
+    return_dict: bool = False,
+    return_version: int = -1,
+    max_batch_size: Optional[int] = None,
+) -> List[Union["BaseModel", "FailedOperation", Dict[str, Any]]]:
+    """Executes a single CMS program on many QCSchema inputs in the current process.
+
+    Harnesses that opt in (see :attr:`~qcengine.programs.ProgramHarness.max_batch_size`) receive compatible inputs
+    together. Everything else, including every procedure, runs through :func:`compute` one input at a time.
+
+    Parameters
+    ----------
+    inputs
+        QCSchema inputs, each anything that :func:`compute` accepts. Specifications, schema versions, and dictionaries
+        or models may be mixed.
+    program
+        The CMS program or procedure with which to execute every input.
+    raise_error
+        Raise the first error encountered, discarding other results (`True`), or encode each error in the
+        `FailedOperation` for its input (`False`).
+    task_config
+        A dictionary of local configuration options corresponding to a TaskConfig object. This is the budget for the
+        whole call: batches run one after another and each may use all of it. A native batch is retried as a unit, up
+        to ``retries`` times, if the harness raises ``RandomError``.
+    return_dict
+        Returns dictionary serializations instead of models. See :func:`compute`.
+    return_version
+        The schema version to return. If -1, the version of each input is used.
+    max_batch_size
+        Lowers the harness's own limit on how many inputs it receives together. Use 1 to disable native batching.
+
+    Returns
+    -------
+    results
+        One result or FailedOperation per input, in input order, each as :func:`compute` would return it. For results
+        from a native batch, provenance has the additional fields ``batch_size`` and ``batch_wall_time``, and
+        ``wall_time`` is an equal share of the latter.
+
+    Notes
+    -----
+    If a native batch raises or returns something that can't be matched to its inputs, the affected inputs fail. They
+    are not rerun, since some of the work may have completed.
+
+    .. versionadded:: 0.53.0
+
+    """
+    if isinstance(inputs, (dict, str)) or hasattr(inputs, "schema_version"):
+        raise TypeError("compute_batch takes a sequence of inputs. Use compute for a single input.")
+    if max_batch_size is not None and max_batch_size < 1:
+        raise ValueError(f"max_batch_size must be at least 1, not {max_batch_size}.")
+    if return_version not in (-1, 1, 2):
+        raise ValueError(f"return_version must be -1, 1, or 2, not {return_version}.")
+
+    inputs = list(inputs)
+    results = [None] * len(inputs)
+    executor, batches = _plan_native_batches(inputs, program, task_config, return_dict, return_version, max_batch_size)
+
+    for batch in batches:
+        for item, result in zip(batch, _compute_native_batch(executor, batch, raise_error, return_dict)):
+            results[item.index] = result
+
+    for index, input_data in enumerate(inputs):
+        if results[index] is None:
+            try:
+                results[index] = compute(
+                    input_data,
+                    program,
+                    raise_error=raise_error,
+                    task_config=task_config,
+                    return_dict=return_dict,
+                    return_version=return_version,
+                )
+            except Exception as exc:
+                # compute() can still raise for, e.g., inputs that aren't a dict or model
+                if raise_error:
+                    raise
+                results[index] = _unprocessable_input(input_data, exc, return_dict, return_version)
+
+    return results
+
+
+@dataclass
+class _BatchItem:
+    """An input that has been validated for a native batch."""
+
+    index: int  # position among the inputs to compute_batch
+    original: Union[Dict[str, Any], "BaseModel"]
+    model: "AtomicInput"
+    config: "TaskConfig"
+    return_version: int
+
+    def fail(self, metadata: Dict[str, Any], return_dict: bool) -> Union["FailedOperation", Dict[str, Any]]:
+        """Encode the error in ``metadata`` with the same payload as `compute`."""
+        payload = self.original
+        if self.return_version >= 2:
+            payload = self.model
+        elif isinstance(payload, dict):
+            payload = payload.copy()
+        return handle_output_metadata(payload, metadata, return_dict=return_dict, convert_version=self.return_version)
+
+
+def _plan_native_batches(
+    inputs, program, task_config, return_dict, return_version, max_batch_size
+) -> Tuple[Optional["ProgramHarness"], List[List[_BatchItem]]]:
+    """Group the inputs that the harness can take together. Inputs left out are to be run by `compute`, which also
+    reports any problem encountered here."""
+
+    try:
+        if program.lower() in list_all_procedures():
+            return None, []
+        executor = get_program(program)
+    except Exception:
+        return None, []
+
+    limit = min(executor.max_batch_size, max_batch_size or executor.max_batch_size)
+    if limit < 2:
+        return executor, []
+
+    groups = {}
+    for index, original in enumerate(inputs):
+        try:
+            model, input_version = executor.build_input_model(original, return_input_schema_version=True)
+            version = input_version if return_version == -1 else return_version
+            if version == 1 and sys.version_info >= (3, 14):
+                # see compute() for v1 on Python 3.14+
+                if not (return_dict and os.environ.get("QCNG_USE_V1V2_SHIM")):
+                    continue
+                version = QCEL_V1V2_SHIM_CODE
+
+            # take out the local config without altering the caller's input
+            spec = model.specification
+            extras = dict(spec.extras)
+            config = get_config(task_config={**(task_config or {}), **extras.pop("_qcengine_local_config", {})})
+            model = model.model_copy(update={"specification": spec.model_copy(update={"extras": extras})})
+
+            key = executor.batch_key(model)
+        except Exception:
+            continue
+        if key is not None:
+            item = _BatchItem(index, original, model, config, version)
+            groups.setdefault((key, config.model_dump_json()), []).append(item)
+
+    batches = [group[i : i + limit] for group in groups.values() for i in range(0, len(group), limit)]
+    return executor, [batch for batch in batches if len(batch) > 1]
+
+
+def _compute_native_batch(executor, batch: List[_BatchItem], raise_error: bool, return_dict: bool) -> List[Any]:
+    """Run one batch through the harness and return a finished result or FailedOperation for each item."""
+
+    config = batch[0].config
+    outputs = None
+    with compute_wrapper(capture_output=False, raise_error=raise_error) as batch_metadata:
+        with environ_context(config=config):
+            for attempt in range(config.retries + 1):
+                try:
+                    outputs = executor.compute_batch([item.model for item in batch], config)
+                    break
+                except RandomError:
+                    if attempt == config.retries:
+                        raise
+                    batch_metadata["retries"] += 1
+
+        if not isinstance(outputs, (list, tuple)) or len(outputs) != len(batch):
+            found = f"{len(outputs)} results" if isinstance(outputs, (list, tuple)) else type(outputs).__name__
+            raise UnknownError(f"{executor.name} batch of {len(batch)} inputs returned {found}; results discarded.")
+
+    shared = {
+        "retries": batch_metadata["retries"],
+        "wall_time": batch_metadata["wall_time"] / len(batch),
+        "provenance": {"batch_size": len(batch), "batch_wall_time": batch_metadata["wall_time"]},
+    }
+    if not batch_metadata["success"]:
+        return [item.fail({**batch_metadata, **shared}, return_dict) for item in batch]
+
+    results = []
+    for item, output in zip(batch, outputs):
+        with compute_wrapper(capture_output=False, raise_error=raise_error) as metadata:
+            # finishing is guarded, too, so that one bad output can't take down its neighbors
+            result = handle_output_metadata(
+                _check_batch_output(output, item, executor.name),
+                {**metadata, **shared},
+                raise_error=raise_error,
+                return_dict=return_dict,
+                convert_version=item.return_version,
+            )
+        if not metadata["success"]:
+            result = item.fail({**metadata, **shared}, return_dict)
+        results.append(result)
+
+    return results
+
+
+def _check_batch_output(output, item: _BatchItem, program: str):
+    """Return a harness's output for ``item`` if it belongs there, else raise."""
+    from qcelemental.models.v2 import AtomicInput, AtomicResult, FailedOperation
+
+    if isinstance(output, Exception):
+        raise output
+    if not isinstance(output, (AtomicResult, FailedOperation)):
+        raise UnknownError(f"{program} batch returned a {type(output).__name__}, not a v2 result, for an input.")
+
+    if isinstance(output, FailedOperation) and output.input_data is None:
+        return output.model_copy(update={"input_data": item.model})
+
+    echo = output.input_data
+    if isinstance(echo, AtomicInput) and echo is not item.model:
+        if echo.model_dump_json() != item.model.model_dump_json():
+            raise UnknownError(f"{program} batch returned the result of another input; outputs may be out of order.")
+    return output
+
+
+def _unprocessable_input(input_data, exc: Exception, return_dict: bool, return_version: int):
+    """Encode an error that `compute` raised rather than returned."""
+    if return_version == -1:
+        is_dict = isinstance(input_data, dict)
+        schema_version = input_data.get("schema_version") if is_dict else getattr(input_data, "schema_version", 1)
+        return_version = 2 if schema_version == 2 else 1
+    if sys.version_info >= (3, 14):
+        return_version = 2
+
+    with compute_wrapper(capture_output=False) as metadata:
+        raise exc
+    return handle_output_metadata(
+        {"input_data": repr(input_data)}, metadata, return_dict=return_dict, convert_version=return_version
     )
 
 

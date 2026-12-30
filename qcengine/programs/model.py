@@ -26,6 +26,8 @@ class ProgramHarness(BaseModel, abc.ABC):
     node_parallel: bool
     managed_memory: bool
     extras: Optional[Dict[str, Any]] = None
+    max_batch_size: int = 1
+    """Most inputs that `compute_batch` accepts at once. The default opts out of native batching."""
 
     model_config = ConfigDict(
         frozen=True,
@@ -49,6 +51,30 @@ class ProgramHarness(BaseModel, abc.ABC):
                     qcng.compute() method and either raised or packaged as a FailedOperation object.
         """
         pass
+
+    def compute_batch(
+        self, inputs: List["AtomicInput"], config: TaskConfig
+    ) -> List[Union["AtomicResult", "FailedOperation", Exception]]:
+        """Optional method to compute several inputs together, called by qcng.compute_batch()
+
+        To opt in, implement this method and set ``max_batch_size`` above 1. How the inputs are run is up to the
+        harness, e.g., vectorized or in sequence with shared setup, so long as it stays within ``config``.
+
+        Note:
+            * ``inputs`` has 2 to ``max_batch_size`` members, all with the same :meth:`batch_key` and ``config``.
+            * Return one entry per input, in order. Each entry may be anything that :meth:`compute` could return or,
+              rather than raise, an exception instance. Results must have the ``input_data`` they were computed from.
+            * Raise only if no member can be salvaged; all are then reported as failed and are not rerun, except that
+              ``RandomError`` retries the whole batch.
+        """
+        raise NotImplementedError(f"compute_batch is not implemented for {self.name}.")
+
+    def batch_key(self, input_data: "AtomicInput") -> Optional[str]:
+        """Label for inputs that :meth:`compute_batch` can take together, or None to run an input on its own.
+
+        By default, inputs must have identical specifications. Override to relax or tighten this.
+        """
+        return input_data.specification.model_dump_json()
 
     @staticmethod
     @abc.abstractmethod
