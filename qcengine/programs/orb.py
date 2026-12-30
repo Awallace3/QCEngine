@@ -24,7 +24,7 @@ class ORBHarness(ProgramHarness):
         "thread_parallel": False,
         "node_parallel": False,
         "managed_memory": False,
-        "max_batch_size": 16,  # throughput on CPU levels off by here
+        "max_batch_size": 16,  # gives most of the gain on both CPU and GPU
     }
 
     version_cache: Dict[str, str] = {}
@@ -82,7 +82,11 @@ class ORBHarness(ProgramHarness):
         return self.compute_batch([input_data], config)[0]
 
     def compute_batch(self, inputs: List["AtomicInput"], config: "TaskConfig") -> List["AtomicResult"]:
-        """Evaluate molecules in one model call. All ``inputs`` have the same specification; see `batch_key`."""
+        """Evaluate molecules in one model call. All ``inputs`` have the same specification; see `batch_key`.
+
+        ORB sums reference energies in float32, so a total energy may differ from `compute` in its last float32 digit,
+        up to 3e-4 hartree at 3000 hartree. Forces are predicted, and returned in properties, for any driver.
+        """
         self.found(raise_error=True)
 
         from qcengine.units import ureg

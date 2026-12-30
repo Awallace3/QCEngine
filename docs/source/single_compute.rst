@@ -70,9 +70,9 @@ To run many inputs with the same program, pass them to ``compute_batch``:
     >>> [ret.success for ret in rets]
     [True, False, True]
 
-There is always one result or ``FailedOperation`` per input, in order, equivalent to calling ``compute`` on each. Inputs
-may differ in every respect, including specification and schema version. All run in the current process, one batch after
-another, with ``task_config`` as the budget for the whole call.
+There is always one result or ``FailedOperation`` per input, in order, equivalent to calling ``compute`` on each up to
+the numerical precision of the program. Inputs may differ in every respect, including specification and schema version.
+All run in the current process, one batch after another, with ``task_config`` as the budget for the whole call.
 
 Programs with native batching receive compatible inputs together, up to the limit given by
 ``qcng.get_program("orb").max_batch_size``. Lower the limit with the ``max_batch_size`` argument, for example, if large
