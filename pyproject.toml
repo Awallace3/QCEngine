@@ -135,6 +135,7 @@ markers = [
     "qcdb: tests using QCDB software; skip if unavailable",
     "qchem: tests using Q-Chem software; skip if unavailable",
     "qcmanybody: tests using QCManyBody software; skip if unavailable",
+    "qcmlforge: tests using QCMLForge software; skip if unavailable",
     "qcore: tests using Qcore (ret.) software; skip if unavailable",
     "rdkit: tests using RDKIT software; skip if unavailable",
     "terachem: tests using TeraChem software; skip if unavailable",

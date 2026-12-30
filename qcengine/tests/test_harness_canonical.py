@@ -41,6 +41,7 @@ _canonical_methods = [
     pytest.param("mace", {"method": "small"}, {}, marks=using("mace")),
     pytest.param("aimnet2", {"method": "b973c"}, {}, marks=using("aimnet2")),
     pytest.param("orb", {"method": "orb-v3-direct-omol"}, {"device": "cpu"}, marks=using("orb")),
+    pytest.param("qcmlforge", {"method": "ff6-dh"}, {}, marks=using("qcmlforge")),
     pytest.param("s-dftd3", {"method": "b3lyp-d3"}, {}, marks=using("s-dftd3")),
     pytest.param("dftd4", {"method": "b3lyp-d4"}, {}, marks=using("dftd4")),
     # add as programs available
@@ -122,7 +123,7 @@ def test_compute_gradient(program, model, keywords, schema_versions, request):
             extras={"mytag": "something"},
             keywords=keywords,
         )
-    if program in ["adcc"]:
+    if program in ["adcc", "qcmlforge"]:
         inp = checkver_and_convert(inp, request.node.name, "pre")
         with pytest.raises(qcng.exceptions.InputError) as e:
             qcng.compute(inp, program, raise_error=True, return_version=retver)
