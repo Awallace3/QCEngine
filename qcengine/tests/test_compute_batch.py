@@ -369,11 +369,14 @@ def test_isolate_matches_scalar(toy, return_version, return_dict):
         assert type(b) is type(s)
         b, s = stripped(b), stripped(s)
         if s["success"]:
-            assert b["provenance"].pop("batch_error")
+            batch_error = b["provenance"].pop("batch_error")
+            assert batch_error == "RuntimeError: toy tensor error"
         else:
-            assert b["error"].pop("extras")["batch"]["index"] == 1
-            assert b["error"].pop("error_message").startswith(s["error"].pop("error_message"))
-            s["error"].pop("extras", None)
+            batch_extras, batch_message = b["error"].pop("extras"), b["error"].pop("error_message")
+            scalar_extras, scalar_message = s["error"].pop("extras", None), s["error"].pop("error_message")
+            assert batch_extras["batch"]["index"] == 1
+            assert not scalar_extras
+            assert batch_message.startswith(scalar_message)
         assert qcel.testing.compare_recursive(s, b)
 
 

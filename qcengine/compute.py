@@ -315,9 +315,10 @@ def compute_batch(
 
     def run_alone(index):
         input_data = inputs[index]
-        try:
+        result = None
+        with compute_wrapper(capture_output=False, raise_error=raise_error) as metadata:
             with _naming_input(index, input_data):
-                return compute(
+                result = compute(
                     input_data,
                     program,
                     raise_error=raise_error,
@@ -325,11 +326,10 @@ def compute_batch(
                     return_dict=return_dict,
                     return_version=return_version,
                 )
-        except Exception as exc:
+        if not metadata["success"]:
             # compute() can still raise for, e.g., inputs that aren't a dict or model
-            if raise_error:
-                raise
-            return _unprocessable_input(input_data, exc, return_dict, return_version)
+            result = _unprocessable_input(input_data, metadata, return_dict, return_version)
+        return result
 
     for batch in batches:
         batch_results, error = _compute_native_batch(executor, batch, raise_error, return_dict)
@@ -418,6 +418,7 @@ def _compute_native_batch(
 
     config = batch[0].config
     batch_metadata = {"retries": 0}
+    outputs = None
     start = time.time()
     try:
         with environ_context(config=config):
@@ -577,7 +578,7 @@ def _check_batch_output(output, item: _BatchItem, program: str):
     return output
 
 
-def _unprocessable_input(input_data, exc: Exception, return_dict: bool, return_version: int):
+def _unprocessable_input(input_data, metadata: Dict[str, Any], return_dict: bool, return_version: int):
     """Encode an error that `compute` raised rather than returned."""
     if return_version == -1:
         is_dict = isinstance(input_data, dict)
@@ -586,8 +587,6 @@ def _unprocessable_input(input_data, exc: Exception, return_dict: bool, return_v
     if sys.version_info >= (3, 14):
         return_version = 2
 
-    with compute_wrapper(capture_output=False) as metadata:
-        raise exc
     return handle_output_metadata(
         {"input_data": repr(input_data)}, metadata, return_dict=return_dict, convert_version=return_version
     )
