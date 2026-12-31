@@ -1,7 +1,8 @@
-"""Start the stock QCFractal compute manager, with start/end logging in every arm and a persistent worker in B, C and D.
+"""Start the stock QCFractal compute manager, with start/end logging in every arm and a persistent worker in B to E.
 
 D is C with a calculation limit: after RECYCLE_AFTER records the worker is retired, its private scratch directory is deleted
 and the next record starts a new worker.  Retiring and restarting happen inside that next record's measured time.
+E is C on a Psi4 that cleans up after itself: memory probes on, the worker's own scratch workaround off.
 """
 import json, os, shutil, subprocess, sys, time
 
@@ -10,7 +11,7 @@ import qcfractalcompute.apps.helpers as helpers
 from qcfractalcompute.compute_manager_cli import main
 
 ARM = os.environ["ARM"]
-assert ARM in "ABCD"
+assert ARM in "ABCDE"
 LIMIT = int(os.environ["RECYCLE_AFTER"]) if ARM == "D" else None
 ROOT, served, gen, gendir = os.environ["PSI_SCRATCH"], 0, 0, None
 log = open(os.environ["EXEC_LOG"], "a", buffering=1)
@@ -26,7 +27,7 @@ def launch():
     r, w = os.pipe()
     err = open(os.environ["EXEC_LOG"] + ".child.err", "a")
     p = subprocess.Popen(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "warm_server.py")], stdin=subprocess.PIPE,
-                         stdout=err, stderr=err, pass_fds=[w], env={**os.environ, "REPLY_FD": str(w), "PSI_SCRATCH": scr, "MEM_PROBE": "1" if LIMIT else "0"}, text=True, cwd=scr)
+                         stdout=err, stderr=err, pass_fds=[w], env={**os.environ, "REPLY_FD": str(w), "PSI_SCRATCH": scr, "MEM_PROBE": "1" if ARM in "DE" else "0", "RECORD_SCRATCH": "0" if ARM == "E" else "1"}, text=True, cwd=scr)
     os.close(w)
     p.reply = os.fdopen(r)
     log.write(json.dumps({"ev": "launch", "t": time.time(), "pid": p.pid}) + "\n")
@@ -69,13 +70,13 @@ def persistent(conda_env_name, cmd, cwd, env):
         child = launch()
     served += 1
     try:
-        child.stdin.write(json.dumps({"script": cmd[1], "payload": cmd[2], "psiapi": ARM in "CD"}) + "\n")
+        child.stdin.write(json.dumps({"script": cmd[1], "payload": cmd[2], "psiapi": ARM in "CDE"}) + "\n")
         child.stdin.flush()
         ans = child.reply.readline()
     except BrokenPipeError:
         ans = ""
     t1 = time.time()
-    if ans and LIMIT:
+    if ans and ARM in "DE":
         log.write(json.dumps({"ev": "mem", "gen": gen, "served": served, **(json.loads(ans).get("mem") or {})}) + "\n")
     if ans and (ans := json.loads(ans))["rc"] == 0:
         ret = json.load(open(cmd[2] + ".out"))

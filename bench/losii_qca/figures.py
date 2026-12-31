@@ -8,8 +8,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-COLOR = {"A": "#257de0", "B": "#f47230", "C": "#00b894", "D": "#f2a600"}
-NAME = {"A": "A  fresh process", "B": "B  persistent + subprocess", "C": "C  persistent + in-process", "D": "D  as C, worker recycled"}
+COLOR = {"A": "#257de0", "B": "#f47230", "C": "#00b894", "D": "#f2a600", "E": "#8e5bd9"}
+NAME = {"A": "A  fresh process", "B": "B  persistent + subprocess", "C": "C  persistent + in-process", "D": "D  as C, worker recycled", "E": "E  as C, patched Psi4"}
 INK, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
 plt.rcParams.update({"font.size": 10, "axes.edgecolor": GRID, "axes.labelcolor": MUTED, "xtick.color": MUTED, "ytick.color": MUTED, "text.color": INK, "axes.spines.top": False,
                      "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True, "savefig.dpi": 160, "savefig.bbox": "tight"})
@@ -30,7 +30,7 @@ def main():
     fig, axes = plt.subplots(1, len(reps), figsize=(4.6 * len(reps), 3.8), sharey=True, squeeze=False, layout="constrained")
     for ax, rep in zip(axes[0], reps):
         ends = {}
-        for arm in "ABCD":
+        for arm in "ABCDE":
             t = sorted(float(r["t_end"]) for r in rows if r["rep"] == rep and r["arm"] == arm)
             if t:
                 w = arms[rep, arm]["window"]
@@ -49,7 +49,7 @@ def main():
     cmps = [("B", "A"), ("C", "A")]
     fig, axes = plt.subplots(1, len(reps), figsize=(4.6 * len(reps), 3.8), sharey=True, squeeze=False, layout="constrained")
     for ax, rep in zip(axes[0], reps):
-        wall = {arm: {r["ordinal"]: float(r["wall"]) for r in rows if r["rep"] == rep and r["arm"] == arm} for arm in "ABCD"}
+        wall = {arm: {r["ordinal"]: float(r["wall"]) for r in rows if r["rep"] == rep and r["arm"] == arm} for arm in "ABCDE"}
         for x, ref in cmps:
             o = sorted(set(wall[x]) & set(wall[ref]))
             if o:
@@ -67,13 +67,13 @@ def main():
 
     fig, axes = plt.subplots(len(reps), 3, figsize=(12, 3.2 * len(reps)), squeeze=False, layout="constrained")
     for line, rep in zip(axes, reps):
-        for arm in "BCD":
+        for arm in "BCDE":
             if (rep, arm) not in arms:
                 continue
             x = [r for r in rows if r["rep"] == rep and r["arm"] == arm]
             pos = [int(r["pos"]) for r in x]
             line[0].plot(pos, [int(r["child_rss_kib"] or 0) / 1024**2 for r in x], color=COLOR[arm], lw=2, label=NAME[arm])
-            if arm == "C":
+            if arm in "CE":
                 g = arms[rep, arm]["gpu_floor_mib_at"]
                 line[1].plot([p for p, _ in g], [m / 1024 for _, m in g], color=COLOR[arm], lw=2)
             elif arm == "D" and any(r["gpu_held_mib"] for r in x):

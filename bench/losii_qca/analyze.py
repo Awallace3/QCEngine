@@ -92,11 +92,11 @@ def load(d, root):
          "problems": problems, **gpu_trace(root, w["t0"], w["deadline"])}
     if w["arm"] != "A" and ok:
         s.update(rss_mib_at=[(x["pos"], round(x["child_rss_kib"] / 1024)) for x in ok[:: max(1, len(ok) // 12)] if x["child_rss_kib"]])
-    if w["arm"] in "BC":   # D's worker changes inside a block, so D uses its own per-record samples below
+    if w["arm"] in "BCE":   # D's worker changes inside a block, so D uses its own per-record samples below
         s["gpu_floor_mib_at"] = gpu_floor(root, w["t0"], ok)
-    if w["arm"] == "D":
+    if w["arm"] in "DE":
         mem = [e for e in ex if e["ev"] == "mem"]
-        s["recycle_after"], s["mem"] = int(env["recycle_after"]), mem
+        s["recycle_after"], s["mem"] = env["recycle_after"], mem
         s["retirements"] = [e for e in ex if e["ev"] == "retire"]
         for r, m in zip(rows, mem):
             r["gpu_held_mib"] = m["gpu"] / 2**20 if m.get("gpu") is not None else None
@@ -169,7 +169,7 @@ def main():
         allrows[s["rep"], s["arm"]] = rows
         s["poll_replay"] = {f"{p}s": replay(rows, s["window"], p) for p in (2, 5, 10, 30)}
     rng = np.random.default_rng(20261230)
-    pairs = {f"{rep}:{x}/{ref}": pair(allrows[rep, ref], allrows[rep, x], rng) for rep in sorted({r for r, _ in allrows}) for ref, x in (("A", "B"), ("A", "C"), ("B", "C"), ("A", "D"), ("C", "D"))
+    pairs = {f"{rep}:{x}/{ref}": pair(allrows[rep, ref], allrows[rep, x], rng) for rep in sorted({r for r, _ in allrows}) for ref, x in (("A", "B"), ("A", "C"), ("B", "C"), ("A", "D"), ("C", "D"), ("A", "E"), ("C", "E"))
              if (rep, ref) in allrows and (rep, x) in allrows}
     for k, p in pairs.items():
         rep, x, ref = k.split(":")[0], k[-3], k[-1]

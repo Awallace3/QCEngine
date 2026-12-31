@@ -75,6 +75,7 @@ def record_scratch():
 
 
 MEM = os.environ.get("MEM_PROBE") == "1"
+OWN_SCRATCH = os.environ.get("RECORD_SCRATCH", "1") == "1"   # 0 leaves the cleaning to Psi4
 
 reply = os.fdopen(int(os.environ["REPLY_FD"]), "w", buffering=1)
 for line in sys.stdin:
@@ -87,7 +88,7 @@ for line in sys.stdin:
     out, rc, err = io.StringIO(), 0, ""
     sys.argv = [req["script"], req["payload"]]
     try:
-        with record_scratch() if req["psiapi"] else contextlib.nullcontext(), contextlib.redirect_stdout(out):
+        with record_scratch() if req["psiapi"] and OWN_SCRATCH else contextlib.nullcontext(), contextlib.redirect_stdout(out):
             runpy.run_path(req["script"], run_name="__main__")
     except BaseException:
         rc, err = 1, traceback.format_exc()

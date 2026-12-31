@@ -53,3 +53,14 @@ Questions: does recycling return RSS, GPU memory and scratch to their starting l
 the same replicate, and do the energies still agree within 1e-7 Eh?
 Each D record logs RSS, peak RSS, malloc heap in use and free, and this process's GPU memory (NVML). At retirement the worker also
 reports memory after `gc.collect()` and after `malloc_trim(0)`, which separates live memory, uncollected garbage and free heap.
+
+## Arm E, added 2026-12-31 at the user's request, before any replicate 1 or 2 job started
+E is C on a patched Psi4: benchmark commit 0c01ef8316 plus the three commits of fork PR #105 (Awallace3/psi4, a00e3ad91c),
+cherry-picked unchanged and built with the same script and options. The worker's own scratch workaround (`record_scratch`) is off,
+so any cleaning is Psi4's. Each record logs memory as in D; the worker is never recycled. It runs on an H100, like replicate 3.
+Compared with replicate 3's C (stock Psi4, same GPU model, same work, run a day earlier). Pass conditions, fixed before the run:
+- GPU memory of the worker: slope below 0.1 MiB per record after record 20 (stock: 3.9).
+- Scratch: 0 files left between records (stock: 2 per record).
+- Host heap in use: slope below 0.1 MiB per record after record 100. RSS is reported, since malloc may keep freed memory.
+- Energies within 1e-7 Eh of A and C; anything above 1e-9 Eh is examined against run-to-run noise.
+Throughput against C is reported, but it is one run against one run on different days, so only a large change would mean anything.
