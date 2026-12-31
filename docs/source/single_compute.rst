@@ -76,15 +76,31 @@ All run in the current process, one batch after another, with ``task_config`` as
 
 Programs with native batching receive compatible inputs together. How many at a time defaults to a recommendation,
 ``qcng.get_program("orb").default_batch_size``. Set the ``max_batch_size`` argument to go below or above it. Larger
-batches may be faster but need more memory, in proportion to the size of the molecules, and running out of memory fails
-the whole batch. They may also change results slightly. For ORB, see the precision note in its harness.
+batches may be faster but need more memory, in proportion to the size of the molecules. They may also change results slightly. For ORB, see the precision note in its harness.
 
 For programs without native batching, ``default_batch_size`` is 1, and ``compute_batch`` runs ``compute`` on each input
 regardless of ``max_batch_size``. That saves repeated startup only for programs that QCEngine runs within its own
 process.
 
-If a native batch as a whole fails, all of its inputs are returned as ``FailedOperation``, and none are rerun. Resubmit
-them with ``max_batch_size=1`` to isolate a problem input.
+If a native batch fails as a whole, ``compute_batch`` runs its inputs again one at a time to find which are responsible.
+Good inputs still return results, and a warning summarizes what happened::
+
+    orb batch of 16 inputs failed with: RuntimeError: ...
+    15 succeed alone. Responsible: input 3 (id 'dimer-3', C2H6O).
+
+Each input at fault returns a ``FailedOperation`` with its own error. To collect them:
+
+.. code:: python
+
+   >>> [r.error.extras["batch"]["index"] for r in ret
+   ...  if not r.success and (r.error.extras or {}).get("batch", {}).get("responsible")]
+   [3]
+
+``responsible`` is None rather than True if it can't be determined, because every input fails alone or because the
+program stopped working in this process, as after some GPU errors. Try those again in a new process. If every input
+succeeds alone, the batch itself was the problem, usually by running out of memory, and a lower ``max_batch_size`` avoids
+the repeated work. The error is then kept as ``batch_error`` in the provenance of each result. A crash of the Python
+process itself can't be handled here.
 
 Results
 -------

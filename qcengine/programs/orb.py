@@ -1,9 +1,10 @@
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Union
 
+import numpy as np
 from qcelemental.models.v2 import AtomicResult, Provenance
 from qcelemental.util import safe_version, which_import
 
-from qcengine.exceptions import InputError
+from qcengine.exceptions import InputError, ResourceError, UnknownError
 from qcengine.programs.model import ProgramHarness
 
 if TYPE_CHECKING:
@@ -79,9 +80,14 @@ class ORBHarness(ProgramHarness):
         return self._CACHE[key]
 
     def compute(self, input_data: "AtomicInput", config: "TaskConfig") -> "AtomicResult":
-        return self.compute_batch([input_data], config)[0]
+        result = self.compute_batch([input_data], config)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    def compute_batch(self, inputs: List["AtomicInput"], config: "TaskConfig") -> List["AtomicResult"]:
+    def compute_batch(
+        self, inputs: List["AtomicInput"], config: "TaskConfig"
+    ) -> List[Union["AtomicResult", InputError, UnknownError]]:
         """Evaluate molecules in one model call. All ``inputs`` have the same specification; see `batch_key`.
 
         ORB sums reference energies in float32, so a total energy may differ from `compute` in its last float32 digit,
@@ -101,6 +107,13 @@ class ORBHarness(ProgramHarness):
                 f"ORB can only compute energy and gradient driver methods. Requested {specification.driver} not supported."
             )
 
+        # ORB may either raise for the whole batch or return a meaningless energy for these
+        results = [self._check_geometry(input_data) for input_data in inputs]
+        valid = [i for i, error in enumerate(results) if error is None]
+        if not valid:
+            return results
+
+        import torch
         from ase import Atoms
 
         # the omol models are charge/spin conditioned and require both together in atoms.info
@@ -113,23 +126,39 @@ class ORBHarness(ProgramHarness):
                     "spin": input_data.molecule.molecular_multiplicity,
                 },
             )
-            for input_data in inputs
+            for input_data in (inputs[i] for i in valid)
         ]
-        batch = adapter.from_ase_atoms_list(atoms, device=device)
-        out = model.predict(batch)
+        try:
+            batch = adapter.from_ase_atoms_list(atoms, device=device)
+            out = model.predict(batch)
+        except torch.cuda.OutOfMemoryError as exc:
+            raise ResourceError(
+                f"ORB ran out of GPU memory for {len(atoms)} molecule(s) at once with {sum(map(len, atoms))} atoms in "
+                f"total, the largest with {max(map(len, atoms))}. {exc}"
+            ) from None
 
         # conservative regressors name their outputs on the model (and may suffix a level of
         # theory); direct regressors just key on the head names
         energies = out[getattr(model, "energy_name", "energy")].reshape(-1).tolist()
         forces = out[getattr(model, "grad_forces_name", "forces")].detach().cpu().numpy()
 
-        results = []
         start = 0
-        for input_data, energy in zip(inputs, energies):
-            stop = start + len(input_data.molecule.atomic_numbers)
-            results.append(self._build_result(input_data, energy, forces[start:stop], device))
+        for i, energy in zip(valid, energies):
+            stop = start + len(inputs[i].molecule.atomic_numbers)
+            if np.isfinite(energy) and np.isfinite(forces[start:stop]).all():
+                results[i] = self._build_result(inputs[i], energy, forces[start:stop], device)
+            else:
+                results[i] = UnknownError("ORB predicted an energy or forces that are not finite for this molecule.")
             start = stop
         return results
+
+    @staticmethod
+    def _check_geometry(input_data: "AtomicInput"):
+        """Return an error if any coordinate is NaN or infinite."""
+        bad = np.flatnonzero(~np.isfinite(input_data.molecule.geometry).all(axis=1)).tolist()
+        if bad:
+            return InputError(f"Molecule has coordinates that are not finite for atoms {bad} (counting from 0).")
+        return None
 
     def _build_result(self, input_data: "AtomicInput", energy: float, forces, device: str) -> "AtomicResult":
         """Package a prediction (eV, eV/angstrom) for one molecule."""

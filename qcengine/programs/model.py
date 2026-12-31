@@ -65,8 +65,9 @@ class ProgramHarness(BaseModel, abc.ABC):
               ``default_batch_size`` unless the caller asks for more. Split them here if there is a hard limit.
             * Return one entry per input, in order. Each entry may be anything that :meth:`compute` could return or,
               rather than raise, an exception instance. Results must have the ``input_data`` they were computed from.
-            * Raise only if no member can be salvaged; all are then reported as failed and are not rerun, except that
-              ``RandomError`` retries the whole batch.
+            * Return an exception for a member that is found to be at fault, so that the user learns which it is. Raise
+              only if that isn't known. All members are then run again through :meth:`compute` to find out, except that
+              ``RandomError`` first retries the whole batch.
         """
         raise NotImplementedError(f"compute_batch is not implemented for {self.name}.")
 

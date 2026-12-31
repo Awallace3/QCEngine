@@ -1,11 +1,14 @@
 """
 Integrates the computes together
 """
+import gc
 import os
 import sys
+import time
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import qcelemental
 
@@ -288,8 +291,13 @@ def compute_batch(
 
     Notes
     -----
-    If a native batch raises or returns something that can't be matched to its inputs, the affected inputs fail. They
-    are not rerun, since some of the work may have completed.
+    If a native batch fails as a whole, its inputs are run again one at a time to find which are responsible, and a
+    warning gives the outcome. Inputs that succeed alone return their results, with the batch's error as
+    ``provenance.batch_error``. For the others, ``error.error_message`` has the input's own error and that of the
+    batch, and ``error.extras["batch"]`` has the ``index`` among ``inputs``, the ``size`` and ``error`` of the batch,
+    and ``responsible``. The last is True if the input is at fault or None if that can't be determined because nothing
+    works alone, or nothing works any longer in this process. With ``raise_error``, the first input to fail alone
+    raises its own error, with notes that identify the input and the batch's error.
 
     .. versionadded:: 0.53.0
 
@@ -305,14 +313,11 @@ def compute_batch(
     results = [None] * len(inputs)
     executor, batches = _plan_native_batches(inputs, program, task_config, return_dict, return_version, max_batch_size)
 
-    for batch in batches:
-        for item, result in zip(batch, _compute_native_batch(executor, batch, raise_error, return_dict)):
-            results[item.index] = result
-
-    for index, input_data in enumerate(inputs):
-        if results[index] is None:
-            try:
-                results[index] = compute(
+    def run_alone(index):
+        input_data = inputs[index]
+        try:
+            with _naming_input(index, input_data):
+                return compute(
                     input_data,
                     program,
                     raise_error=raise_error,
@@ -320,11 +325,22 @@ def compute_batch(
                     return_dict=return_dict,
                     return_version=return_version,
                 )
-            except Exception as exc:
-                # compute() can still raise for, e.g., inputs that aren't a dict or model
-                if raise_error:
-                    raise
-                results[index] = _unprocessable_input(input_data, exc, return_dict, return_version)
+        except Exception as exc:
+            # compute() can still raise for, e.g., inputs that aren't a dict or model
+            if raise_error:
+                raise
+            return _unprocessable_input(input_data, exc, return_dict, return_version)
+
+    for batch in batches:
+        batch_results, error = _compute_native_batch(executor, batch, raise_error, return_dict)
+        if error is not None:
+            batch_results = _isolate_failure(executor.name, batch, error, run_alone)
+        for item, result in zip(batch, batch_results):
+            results[item.index] = result
+
+    for index in range(len(inputs)):
+        if results[index] is None:
+            results[index] = run_alone(index)
 
     return results
 
@@ -394,12 +410,16 @@ def _plan_native_batches(
     return executor, [batch for batch in batches if len(batch) > 1]
 
 
-def _compute_native_batch(executor, batch: List[_BatchItem], raise_error: bool, return_dict: bool) -> List[Any]:
-    """Run one batch through the harness and return a finished result or FailedOperation for each item."""
+def _compute_native_batch(
+    executor, batch: List[_BatchItem], raise_error: bool, return_dict: bool
+) -> Tuple[Optional[List[Any]], Optional[str]]:
+    """Run one batch through the harness. Return either a finished result or FailedOperation for each item or, if the
+    batch failed as a whole, a description of the error."""
 
     config = batch[0].config
-    outputs = None
-    with compute_wrapper(capture_output=False, raise_error=raise_error) as batch_metadata:
+    batch_metadata = {"retries": 0}
+    start = time.time()
+    try:
         with environ_context(config=config):
             for attempt in range(config.retries + 1):
                 try:
@@ -413,18 +433,22 @@ def _compute_native_batch(executor, batch: List[_BatchItem], raise_error: bool, 
         if not isinstance(outputs, (list, tuple)) or len(outputs) != len(batch):
             found = f"{len(outputs)} results" if isinstance(outputs, (list, tuple)) else type(outputs).__name__
             raise UnknownError(f"{executor.name} batch of {len(batch)} inputs returned {found}; results discarded.")
+    except Exception as exc:
+        # keep only the text, since the traceback can hold on to the batch's memory
+        return None, f"{type(exc).__name__}: {exc}"
+    batch_metadata["wall_time"] = time.time() - start
 
     shared = {
         "retries": batch_metadata["retries"],
         "wall_time": batch_metadata["wall_time"] / len(batch),
         "provenance": {"batch_size": len(batch), "batch_wall_time": batch_metadata["wall_time"]},
     }
-    if not batch_metadata["success"]:
-        return [item.fail({**batch_metadata, **shared}, return_dict) for item in batch]
 
     results = []
     for item, output in zip(batch, outputs):
-        with compute_wrapper(capture_output=False, raise_error=raise_error) as metadata:
+        with _naming_input(item.index, item.model), compute_wrapper(
+            capture_output=False, raise_error=raise_error
+        ) as metadata:
             # finishing is guarded, too, so that one bad output can't take down its neighbors
             result = handle_output_metadata(
                 _check_batch_output(output, item, executor.name),
@@ -437,7 +461,101 @@ def _compute_native_batch(executor, batch: List[_BatchItem], raise_error: bool, 
             result = item.fail({**metadata, **shared}, return_dict)
         results.append(result)
 
+    return results, None
+
+
+def _isolate_failure(program: str, batch: List[_BatchItem], error: str, run_alone: Callable[[int], Any]) -> List[Any]:
+    """Run the members of a failed batch one at a time to save the good ones and find which are responsible."""
+
+    def succeeded(result):
+        return result["success"] if isinstance(result, dict) else result.success
+
+    gc.collect()  # the failed batch may have left, e.g., arrays on a GPU in reference cycles
+    size = len(batch)
+    labels = [_label(item.index, item.model) for item in batch]
+    results = []
+    for item in batch:
+        try:
+            results.append(run_alone(item.index))
+        except Exception as exc:  # only if raise_error
+            _add_note(exc, f"This input was run alone because its batch of {size} failed with: {error}")
+            raise
+
+    good = [i for i, result in enumerate(results) if succeeded(result)]
+    # A failure is the input's own fault only if the process still works afterwards. That's known if a later input
+    # succeeded. Otherwise, repeat a good one to find out.
+    proven = good[-1] if good else -1
+    if good and proven < size - 1 and succeeded(run_alone(batch[good[0]].index)):
+        proven = size
+
+    responsible = []
+    for i, (item, label, result) in enumerate(zip(batch, labels, results)):
+        if i in good:
+            results[i] = _amend(result, "provenance", batch_error=error)
+            continue
+        if i < proven:
+            responsible.append(label)
+            verdict = f"{label[0].upper()}{label[1:]} is responsible: it fails alone, unlike {len(good)} others."
+        elif good:
+            verdict = f"Can't tell if {label} is responsible: {program} no longer works in this process."
+        else:
+            verdict = (
+                f"Can't tell if {label} is responsible: all {size} inputs also fail alone. The cause may be something "
+                "they share, such as the specification, installation, or state of this process."
+            )
+        old = result["error"] if isinstance(result, dict) else result.error.model_dump()
+        note = f"{verdict} It was run alone because its {program} batch of {size} failed with: {error}"
+        batch_info = {"index": item.index, "size": size, "error": error, "responsible": True if i < proven else None}
+        results[i] = _amend(
+            result,
+            "error",
+            error_message=f"{old['error_message'].rstrip()}\n\n{note}",
+            extras={**(old.get("extras") or {}), "batch": batch_info},
+        )
+
+    if len(good) == size:
+        summary = "All succeed alone, so the combination is at fault. If it was too large, lower max_batch_size."
+    elif responsible:
+        summary = f"{len(good)} succeed alone. Responsible: {', '.join(responsible)}."
+    else:
+        summary = f"{len(good)} succeed alone. The inputs responsible, if any, could not be determined."
+    warnings.warn(f"{program} batch of {size} inputs failed with: {error}\n{summary}", stacklevel=3)
     return results
+
+
+def _amend(result, field: str, **updates):
+    """Copy of a result, which may be a dict or model, with changes to the members of one field"""
+    if isinstance(result, dict):
+        return {**result, field: {**result[field], **updates}}
+    return result.model_copy(update={field: getattr(result, field).model_copy(update=updates)})
+
+
+def _label(index: int, input_data) -> str:
+    """Describe an input to `compute_batch` well enough for a user to find it."""
+    is_dict = isinstance(input_data, dict)
+    details = []
+    ident = input_data.get("id") if is_dict else getattr(input_data, "id", None)
+    if ident is not None:
+        details.append(f"id {ident!r}")
+    molecule = None if is_dict else getattr(input_data, "molecule", None)
+    if hasattr(molecule, "get_molecular_formula"):
+        details.append(molecule.get_molecular_formula())
+    return f"input {index}" + (f" ({', '.join(details)})" if details else "")
+
+
+@contextmanager
+def _naming_input(index: int, input_data):
+    """Note on any exception which input to `compute_batch` it came from."""
+    try:
+        yield
+    except Exception as exc:
+        _add_note(exc, f"Raised for {_label(index, input_data)} of compute_batch.")
+        raise
+
+
+def _add_note(exc: Exception, note: str) -> None:
+    """Same as ``exc.add_note``, which needs Python 3.11. Tracebacks show notes from then on."""
+    exc.__notes__ = [*getattr(exc, "__notes__", []), note]
 
 
 def _check_batch_output(output, item: _BatchItem, program: str):
