@@ -8,8 +8,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-COLOR = {"A": "#257de0", "B": "#f47230", "C": "#00b894"}
-NAME = {"A": "A  fresh process", "B": "B  persistent + subprocess", "C": "C  persistent + in-process"}
+COLOR = {"A": "#257de0", "B": "#f47230", "C": "#00b894", "D": "#f2a600"}
+NAME = {"A": "A  fresh process", "B": "B  persistent + subprocess", "C": "C  persistent + in-process", "D": "D  as C, worker recycled"}
 INK, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
 plt.rcParams.update({"font.size": 10, "axes.edgecolor": GRID, "axes.labelcolor": MUTED, "xtick.color": MUTED, "ytick.color": MUTED, "text.color": INK, "axes.spines.top": False,
                      "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True, "savefig.dpi": 160, "savefig.bbox": "tight"})
@@ -30,7 +30,7 @@ def main():
     fig, axes = plt.subplots(1, len(reps), figsize=(4.6 * len(reps), 3.8), sharey=True, squeeze=False, layout="constrained")
     for ax, rep in zip(axes[0], reps):
         ends = {}
-        for arm in "ABC":
+        for arm in "ABCD":
             t = sorted(float(r["t_end"]) for r in rows if r["rep"] == rep and r["arm"] == arm)
             if t:
                 w = arms[rep, arm]["window"]
@@ -49,7 +49,7 @@ def main():
     cmps = [("B", "A"), ("C", "A")]
     fig, axes = plt.subplots(1, len(reps), figsize=(4.6 * len(reps), 3.8), sharey=True, squeeze=False, layout="constrained")
     for ax, rep in zip(axes[0], reps):
-        wall = {arm: {r["ordinal"]: float(r["wall"]) for r in rows if r["rep"] == rep and r["arm"] == arm} for arm in "ABC"}
+        wall = {arm: {r["ordinal"]: float(r["wall"]) for r in rows if r["rep"] == rep and r["arm"] == arm} for arm in "ABCD"}
         for x, ref in cmps:
             o = sorted(set(wall[x]) & set(wall[ref]))
             if o:
@@ -64,6 +64,28 @@ def main():
     axes[0][0].set_ylabel("time saved on the same dimer, s")
     axes[0][0].legend(frameon=False)
     done(fig, "saving_per_dimer.png", "Time saved per dimer; points above the dashed line are more than 1.20x faster")
+
+    fig, axes = plt.subplots(len(reps), 3, figsize=(12, 3.2 * len(reps)), squeeze=False, layout="constrained")
+    for line, rep in zip(axes, reps):
+        for arm in "BCD":
+            if (rep, arm) not in arms:
+                continue
+            x = [r for r in rows if r["rep"] == rep and r["arm"] == arm]
+            pos = [int(r["pos"]) for r in x]
+            line[0].plot(pos, [int(r["child_rss_kib"] or 0) / 1024**2 for r in x], color=COLOR[arm], lw=2, label=NAME[arm])
+            if arm == "C":
+                g = arms[rep, arm]["gpu_floor_mib_at"]
+                line[1].plot([p for p, _ in g], [m / 1024 for _, m in g], color=COLOR[arm], lw=2)
+            elif arm == "D" and any(r["gpu_held_mib"] for r in x):
+                line[1].plot(pos, [float(r["gpu_held_mib"] or "nan") / 1024 for r in x], color=COLOR[arm], lw=2)
+            line[2].plot(pos, [float(r["scratch_bytes"] or 0) / 1e9 for r in x], color=COLOR[arm], lw=2)
+        for ax, t in zip(line, ("worker RAM (RSS), GiB", "GPU memory held between dimers, GiB", "scratch left behind, GB")):
+            ax.set_title(t, loc="left", fontsize=10)
+            ax.set_xlabel("dimers served")
+            ax.set_ylim(0)
+        line[0].set_ylabel(title(rep))
+        line[0].legend(frameon=False, loc="center right")
+    done(fig, "memory_growth.png", "What a persistent worker accumulates")
 
 
 main()

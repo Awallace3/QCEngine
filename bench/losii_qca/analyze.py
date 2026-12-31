@@ -35,6 +35,23 @@ def gpu_trace(root, t0, t1):
             "gpu_temp_max": float(a[:, 5].max()), "thermal_samples": int(sum((int(x) & 0x20) != 0 for x in a[:, 6]))}
 
 
+def gpu_floor(root, t0, ok, step=25):
+    """Lowest GPU memory seen by nvidia-smi in each block of `step` records: what the worker holds between calculations."""
+    p, v = root / "apps.trace.csv", []
+    for line in open(p) if p.exists() else ():
+        f = line.replace(";", "").split(",")
+        try:
+            v.append((float(f[0]) - t0, int(f[-1])))
+        except ValueError:
+            continue
+    out = []
+    for i in range(0, len(ok) - step + 1, step):
+        q = [m for t, m in v if ok[i]["t_start"] <= t <= ok[i + step - 1]["t_end"]]
+        if q:
+            out.append((ok[i + step // 2]["pos"], min(q)))
+    return out
+
+
 def load(d, root):
     w = json.load(open(d / "window.json"))
     ex = jl(d / "exec.jsonl")
@@ -48,7 +65,7 @@ def load(d, root):
         e, s = ends.get(r), rec.get(r, {})
         row = {"job": root.name, "rep": env["rep"], "arm": w["arm"], "pos": i + 1, "record": r, "t_start": t - w["t0"], "t_end": e["t"] - w["t0"] if e else None,
                "wall": e["t"] - t if e else None, "worker_ok": e["success"] if e else None, "in_window": bool(e and e["t"] <= w["deadline"]),
-               "child_rss_kib": e.get("child_rss_kib") if e else None, "scratch_entries": e.get("scratch_entries") if e else None, "scratch_bytes": e.get("scratch_bytes") if e else None,
+               "child_rss_kib": e.get("child_rss_kib") if e else None, "scratch_entries": e.get("scratch_entries") if e else None, "scratch_bytes": e.get("scratch_bytes") if e else None, "gpu_held_mib": None,
                **{k: s.get(k) for k in ("ordinal", "id", "status", "energy", "iters", "nbf", "natom", "converged", "cuest_jk", "cpu_jk", "inprocess", "psi4_wall", "qcng_wall", "error_type", "error")}}
         row["counted"] = bool(row["in_window"] and row["worker_ok"] and row["status"] == "complete")
         rows.append(row)
@@ -57,7 +74,7 @@ def load(d, root):
         if row["counted"]:
             if not (row["converged"] and row["cuest_jk"] and not row["cpu_jk"]):
                 problems.append(f"record {r}: converged={row['converged']} cuest={row['cuest_jk']} cpu_jk={row['cpu_jk']}")
-            if row["inprocess"] != (w["arm"] == "C"):
+            if row["inprocess"] != (w["arm"] in "CD"):
                 problems.append(f"record {r}: wrong route, inprocess={row['inprocess']}")
     got = [x["ordinal"] for x in rows if x["ordinal"]]
     known = [x["pos"] for x in rows if x["ordinal"]]
@@ -75,6 +92,14 @@ def load(d, root):
          "problems": problems, **gpu_trace(root, w["t0"], w["deadline"])}
     if w["arm"] != "A" and ok:
         s.update(rss_mib_at=[(x["pos"], round(x["child_rss_kib"] / 1024)) for x in ok[:: max(1, len(ok) // 12)] if x["child_rss_kib"]])
+    if w["arm"] in "BC":   # D's worker changes inside a block, so D uses its own per-record samples below
+        s["gpu_floor_mib_at"] = gpu_floor(root, w["t0"], ok)
+    if w["arm"] == "D":
+        mem = [e for e in ex if e["ev"] == "mem"]
+        s["recycle_after"], s["mem"] = int(env["recycle_after"]), mem
+        s["retirements"] = [e for e in ex if e["ev"] == "retire"]
+        for r, m in zip(rows, mem):
+            r["gpu_held_mib"] = m["gpu"] / 2**20 if m.get("gpu") is not None else None
     s.update(scratch_entries_last=rows[-2]["scratch_entries"] if len(rows) > 1 else None, scratch_bytes_last=rows[-2]["scratch_bytes"] if len(rows) > 1 else None)
     return s, rows
 
@@ -144,13 +169,13 @@ def main():
         allrows[s["rep"], s["arm"]] = rows
         s["poll_replay"] = {f"{p}s": replay(rows, s["window"], p) for p in (2, 5, 10, 30)}
     rng = np.random.default_rng(20261230)
-    pairs = {f"{rep}:{x}/{ref}": pair(allrows[rep, ref], allrows[rep, x], rng) for rep in sorted({r for r, _ in allrows}) for ref, x in (("A", "B"), ("A", "C"), ("B", "C"))
+    pairs = {f"{rep}:{x}/{ref}": pair(allrows[rep, ref], allrows[rep, x], rng) for rep in sorted({r for r, _ in allrows}) for ref, x in (("A", "B"), ("A", "C"), ("B", "C"), ("A", "D"), ("C", "D"))
              if (rep, ref) in allrows and (rep, x) in allrows}
     for k, p in pairs.items():
         rep, x, ref = k.split(":")[0], k[-3], k[-1]
         p["break_even"] = break_even(allrows[rep, ref], allrows[rep, x])
     pooled = {}
-    for cmp_ in ("B/A", "C/A", "C/B"):
+    for cmp_ in ("B/A", "C/A", "C/B", "D/A", "D/C"):
         r = np.log([p["count_ratio"] for k, p in pairs.items() if k.endswith(cmp_) and not k.startswith("pre")])
         if len(r):
             ci = [math.exp(r.mean() + s * T975[len(r) - 1] * r.std(ddof=1) / math.sqrt(len(r))) for s in (-1, 1)] if len(r) > 1 else None
@@ -168,7 +193,7 @@ def main():
         w.writeheader()
         w.writerows(rows)
     for s in arms:
-        print(json.dumps({k: v for k, v in s.items() if k not in ("problems", "rss_mib_at", "gpu_uuid")}), "problems:", len(s["problems"]), s["problems"][:3])
+        print(json.dumps({k: v for k, v in s.items() if k not in ("problems", "rss_mib_at", "gpu_uuid", "mem", "retirements", "gpu_floor_mib_at")}), "problems:", len(s["problems"]), s["problems"][:3])
     print(json.dumps({"pairs": pairs, "pooled": pooled, "spread": spread}, indent=1))
 
 
