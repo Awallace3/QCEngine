@@ -42,3 +42,14 @@ Uncertainty: ratio per replicate, t interval on log ratios when there are at lea
 - Supported: C/A lower bound > 1.20 and all checks pass.
 - Refuted: C/A upper bound < 1.05, or energies fail without a workable reset.
 - Otherwise inconclusive. B is judged by the same thresholds.
+
+## Arm D, added 2026-12-31 at the user's request, after replicate 3 finished and before replicates 1 and 2 started
+D is C with a calculation limit: after `RECYCLE_AFTER` = 100 records the worker is retired, its private scratch directory is
+deleted, and the next record starts a new worker. Retiring and restarting count in that record's measured time.
+Reason: in replicate 3, arm C's idle GPU memory rose by about 3.9 MiB per record, worker RSS by about 0.5 MiB per record at
+first and less later, and scratch by about 16 MB per record. None of these is released while the worker lives.
+D runs in replicate 2, on the same GPU model as that replicate's A, B and C. It is secondary: the A/B/C decision rules are unchanged.
+Questions: does recycling return RSS, GPU memory and scratch to their starting level each time, what does it cost against C in
+the same replicate, and do the energies still agree within 1e-7 Eh?
+Each D record logs RSS, peak RSS, malloc heap in use and free, and this process's GPU memory (NVML). At retirement the worker also
+reports memory after `gc.collect()` and after `malloc_trim(0)`, which separates live memory, uncollected garbage and free heap.

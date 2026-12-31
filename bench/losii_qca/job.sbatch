@@ -12,7 +12,7 @@
 #SBATCH --time=00:33:00
 #SBATCH --output=/storage/project/r-cs207-0/awallace43/runs/qcng-warm-20261230/logs/%x-%j.out
 #SBATCH --error=/storage/project/r-cs207-0/awallace43/runs/qcng-warm-20261230/logs/%x-%j.err
-# ARM=A|B|C (ABC runs all three in turn, preflight only)  BENCH=<commit>  WINDOW=seconds  REP=label. Under one hour, so embers cannot preempt it.
+# ARM=A|B|C|D (D also needs RECYCLE_AFTER=records; ABC runs all three in turn, preflight only)  BENCH=<commit>  WINDOW=seconds  REP=label. Under one hour, so embers cannot preempt it.
 set -eo pipefail; umask 027
 P=/storage/project/r-cs207-0/awallace43; RUN=$P/runs/qcng-warm-20261230; ENV=$P/miniconda/envs/p4cuest_sapt; SW=$P/software
 SDK=$SW/cuest-0.3.0.1-conda-cuda13; PSI=$P/gits/psi4.cuest-composite-0c01ef8316; PIN=0c01ef8316973c857624a6e51068e99c216f20c2
@@ -20,7 +20,7 @@ QC=64982fd087b9b02a76507e2ad2cb75c6f4b4a7e9; SRC=$RUN/src/bench-${BENCH:?}; SNAP
 [[ $(git -C $PSI rev-parse HEAD) == $PIN && $(cat $RUN/src/qcengine/PINNED_COMMIT) == $QC ]]
 [[ -e $RUN/ABORT-$BENCH ]] && { echo "ABORT marker present, not running"; exit 0; }
 (cd $SRC && sha256sum --quiet -c SHA256SUMS); (cd $RUN/seed && sha256sum --quiet -c snap.sha256)
-OUT=$RUN/results/$SLURM_JOB_ID; mkdir $OUT; echo "arm=${ARM:?} rep=${REP:?} bench=$BENCH window=${WINDOW:?}" | tee $OUT/run.env
+OUT=$RUN/results/$SLURM_JOB_ID; mkdir $OUT; echo "arm=${ARM:?} rep=${REP:?} bench=$BENCH window=${WINDOW:?} recycle_after=${RECYCLE_AFTER:-none}" | tee $OUT/run.env
 env | grep -E "^SLURM_JOB_(QOS|PARTITION|NODELIST|ID)|^CUDA_VISIBLE" | tee -a $OUT/run.env
 nvidia-smi --query-gpu=name,uuid,driver_version,memory.total,ecc.errors.uncorrected.volatile.total,compute_mode --format=csv | tee $OUT/gpu.csv
 lscpu | grep -E "Model name|^CPU\(s\)" | tee $OUT/cpu.txt
