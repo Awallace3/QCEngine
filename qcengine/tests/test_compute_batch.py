@@ -2,6 +2,7 @@
 Tests of qcng.compute_batch with a toy harness, whose energy is the nuclear repulsion, that logs every dispatch
 """
 import copy
+import logging
 import sys
 
 import numpy as np
@@ -294,8 +295,13 @@ def test_isolation_preserves_local_config(toy):
 
 
 @pytest.mark.parametrize("bad", [["0"], ["1"], ["3"], ["0", "2"], ["2", "3"]])
-def test_isolate_responsible(toy, bad, caplog):
+def test_isolate_responsible(toy, bad, monkeypatch):
     """If a batch fails as a whole, good members are saved and each bad one is identified"""
+    # Other programs may have disabled logging or replaced pytest's capture handler.
+    messages = []
+    monkeypatch.setattr(
+        logging.getLogger("qcengine.compute"), "warning", lambda fmt, *args: messages.append(fmt % args)
+    )
     toy.break_batch = fail_together
     inputs = [make_input(9, solo=True), *(make_input(i, fail_ids=bad) for i in range(8))]
     ret = qcng.compute_batch(inputs, "toybatch")
@@ -305,7 +311,7 @@ def test_isolate_responsible(toy, bad, caplog):
     check = [[min(set("0123") - set(bad))]] if "3" in bad else []
     assert toy.dispatches[5:] == check + [list("4567"), ["9"]]
 
-    summary = caplog.messages[-1]
+    (summary,) = messages
     assert "toybatch batch of 4 inputs failed with: RuntimeError: toy tensor error" in summary
     for i, r in enumerate(ret[1:5]):
         label = f"input {i + 1} (id '{i}', H2)"
