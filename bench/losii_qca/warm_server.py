@@ -1,11 +1,12 @@
 """Long-lived interpreter that runs QCFractalCompute's own qcengine_compute.py once per request.
 
 Requests are JSON lines on stdin: {"script", "payload", "psiapi"}. The script's stdout goes to payload + ".out" and
-one JSON line on file descriptor REPLY_FD ends the request. Nothing is reset here: what survives between records is the point.
+one JSON line on file descriptor REPLY_FD ends the request. Nothing in memory is reset here: what survives between records is
+the point. Files are different: in-process Psi4 leaves its output file and orbitals behind, so each record gets its own scratch.
 With MEM_PROBE=1 every reply carries a memory sample, and closing stdin gives one last line that separates live memory,
 uncollected Python garbage and free heap that malloc has not returned.
 """
-import contextlib, ctypes, gc, io, json, os, runpy, sys, time, traceback
+import contextlib, ctypes, gc, io, json, os, runpy, shutil, sys, tempfile, time, traceback
 
 
 class ProcInfo(ctypes.Structure):
@@ -51,6 +52,28 @@ def probe():
     return m
 
 
+@contextlib.contextmanager
+def record_scratch():
+    """A Psi4 scratch directory for one in-process record, deleted afterwards whether or not the record worked.
+
+    The subprocess route gets this from `psi4 --scratch <tmpdir>`. In-process, run_qcschema closes its .qcschema_tmpout without
+    deleting it, and the orbitals (<prefix>.180.npy) wait for an atexit hook, which a long-lived worker does not reach.
+    """
+    import psi4
+
+    iom = psi4.core.IOManager.shared_object()
+    before = iom.get_default_path()
+    path = tempfile.mkdtemp(prefix="record-", dir=before)
+    iom.set_default_path(path)
+    try:
+        yield
+    finally:
+        iom.set_default_path(before)
+        shutil.rmtree(path, ignore_errors=True)
+        inside = os.path.join(path, "")
+        psi4.extras.numpy_files[:] = [f for f in psi4.extras.numpy_files if not f.startswith(inside)]
+
+
 MEM = os.environ.get("MEM_PROBE") == "1"
 
 reply = os.fdopen(int(os.environ["REPLY_FD"]), "w", buffering=1)
@@ -64,7 +87,7 @@ for line in sys.stdin:
     out, rc, err = io.StringIO(), 0, ""
     sys.argv = [req["script"], req["payload"]]
     try:
-        with contextlib.redirect_stdout(out):
+        with record_scratch() if req["psiapi"] else contextlib.nullcontext(), contextlib.redirect_stdout(out):
             runpy.run_path(req["script"], run_name="__main__")
     except BaseException:
         rc, err = 1, traceback.format_exc()
