@@ -123,7 +123,7 @@ def test_compute_gradient(program, model, keywords, schema_versions, request):
             extras={"mytag": "something"},
             keywords=keywords,
         )
-    if program in ["adcc", "qcmlforge"]:
+    if program in ["adcc"]:
         inp = checkver_and_convert(inp, request.node.name, "pre")
         with pytest.raises(qcng.exceptions.InputError) as e:
             qcng.compute(inp, program, raise_error=True, return_version=retver)

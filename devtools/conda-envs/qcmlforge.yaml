@@ -17,8 +17,8 @@ dependencies:
     - msgpack
     - packaging
 
-    # TODO: use a release once FF6-DH (Awallace3/QCMLForge#54) is merged
-    - qcmlforge @ git+https://github.com/Awallace3/QCMLForge.git@df2964f532edc0bc2ab98c10cb7a73c100a0d034
+    # TODO: use a release once there is one newer than 0.1.0
+    - qcmlforge @ git+https://github.com/Awallace3/QCMLForge.git@65d7a72019ba50d1f445ed284068b166083f870a
     - qcmanybody
 
     # Testing

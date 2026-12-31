@@ -1,12 +1,16 @@
+import contextlib
 import importlib.metadata
 import os
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar, Dict
 
-from qcelemental.models.v2 import AtomicResult, Provenance
+import numpy as np
+from qcelemental.models.v2 import AtomicResult, Molecule, Provenance
 from qcelemental.util import safe_version, which_import
 
 from qcengine.exceptions import InputError, ResourceError
 from qcengine.programs.model import ProgramHarness
+from qcengine.units import ureg
 
 if TYPE_CHECKING:
     from qcelemental.models.v2 import AtomicInput
@@ -15,22 +19,35 @@ if TYPE_CHECKING:
 
 
 class QCMLForgeHarness(ProgramHarness):
-    """A harness to run QCMLForge total-energy models <https://github.com/Awallace3/QCMLForge>
+    """A harness to run AP-Net intermolecular models from QCMLForge <https://github.com/Awallace3/QCMLForge>
 
-    ``model.method`` is ``ff6-dh``. The result is always the absolute energy of the molecule. FF6-DH's direct
-    interaction energies are a different quantity and are not available here; for interaction energies, run this
-    harness through QCManyBody.
+    As for SAPT in Psi4, one energy calculation on a dimer returns its **interaction** energy, not a total energy.
+    The molecule needs two closed-shell fragments, and the monomers are not calculated separately, so do not run these
+    methods through QCManyBody. ``model.method`` is one of:
 
-    Ghost atoms are ignored, since the model has no basis functions to place on them. Counterpoise-corrected and
-    uncorrected many-body results are therefore equal.
+    ``apnet2``
+        AP-Net2 ensemble trained on SAPT0/aug-cc-pV(D+d)Z. ``return_result`` is the total interaction energy.
+        ``extras["qcvars"]`` holds it and its components under Psi4's names: ``SAPT ELST ENERGY``,
+        ``SAPT EXCH ENERGY``, ``SAPT IND ENERGY``, ``SAPT DISP ENERGY`` and ``SAPT TOTAL ENERGY``.
 
-    Each call evaluates one molecule. The loaded model is reused by later calls in the same Python process.
+        Keyword ``weights`` (str): weight set, default ``qcmlforge``. See
+        ``apnet_pt.hf_pretrained.apnet2_weight_sets()``.
+
+    ``dapnet2``
+        dAP-Net2 estimate of the error in another method's interaction energy, E(m1) - E(CCSD(T)/CBS/CP).
+        **Subtract** ``return_result`` from the m1 interaction energy to correct it.
+
+        Keyword ``m1`` (str, required): the method to correct, such as ``HF/aug-cc-pVDZ/CP``. See
+        ``apnet_pt.pretrained_models.dapnet2_levels_of_theory_pretrained()``.
+
+    ``ff6-dh``
+        Experimental. Unlike the methods above, returns the absolute energy or gradient of any closed-shell molecule.
+
+        Keyword ``group`` (str): training level of theory. See ``apnet_pt.ff6_dh.GROUPS``.
+
+    Ghost atoms never reach a model. Their gradient is zero.
 
     Weights download from Hugging Face on first use if ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1``. Runs on CPU.
-
-    Keywords:
-        group (str): training level of theory that sets the absolute energy scale, default
-            ``omol25|wb97m-v/def2-tzvpd``. See ``apnet_pt.ff6_dh.GROUPS``.
     """
 
     _CACHE = {}
@@ -48,12 +65,12 @@ class QCMLForgeHarness(ProgramHarness):
 
     @staticmethod
     def found(raise_error: bool = False) -> bool:
-        # look for ff6_dh on disk, since `which_import("apnet_pt.ff6_dh")` would import torch
+        # releases through 0.1.0 have no `hf_pretrained`. look on disk since importing it would import torch
         package = which_import("apnet_pt")
-        found = package is not None and os.path.isdir(os.path.join(os.path.dirname(package), "ff6_dh"))
+        found = package is not None and os.path.isfile(os.path.join(os.path.dirname(package), "hf_pretrained.py"))
         if raise_error and not found:
             raise ModuleNotFoundError(
-                "QCMLForge with FF6-DH (Python module 'apnet_pt.ff6_dh') not found. "
+                "QCMLForge newer than 0.1.0 (Python module 'apnet_pt.hf_pretrained') not found. "
                 "Please install via `pip install git+https://github.com/Awallace3/QCMLForge.git`."
             )
         return found
@@ -71,42 +88,110 @@ class QCMLForgeHarness(ProgramHarness):
 
         return self.version_cache[which_prog]
 
-    def load_model(self, name: str):
-        model_name = name.lower()
-        if model_name in self._CACHE:
-            return self._CACHE[model_name]
+    def load_apnet2(self, weights: str) -> list:
+        """The AP-Net2 ensemble members of a weight set."""
+        key = ("apnet2", weights)
+        if key not in self._CACHE:
+            from apnet_pt.AtomPairwiseModels.apnet2 import APNet2Model
+            from apnet_pt.hf_pretrained import apnet2_weight_set_size, resolve_apnet2_weights
 
-        if model_name != "ff6-dh":
-            raise InputError(f"QCMLForge model {name} not recognized. Available: ['ff6-dh']")
+            try:
+                paths = [resolve_apnet2_weights(i, weights) for i in range(apnet2_weight_set_size(weights))]
+            except ValueError as e:  # unknown weight set
+                raise InputError(f"QCMLForge apnet2: {e}") from e
+            except RuntimeError as e:  # weights not cached and download declined or failed
+                raise ResourceError(str(e)) from e
+            self._CACHE[key] = [
+                APNet2Model(pre_trained_model_path=p["pair"], atom_model_pre_trained_path=p["atom"], use_GPU=False)
+                for p in paths
+            ]
+        return self._CACHE[key]
 
-        from apnet_pt.ff6_dh import FF6DH
+    def load_ff6_dh(self):
+        if "ff6-dh" not in self._CACHE:
+            from apnet_pt.ff6_dh import FF6DH
 
-        try:
-            self._CACHE[model_name] = FF6DH.from_pretrained()
-        except RuntimeError as e:  # weights not cached and download declined or failed
-            raise ResourceError(str(e)) from e
-        return self._CACHE[model_name]
+            try:
+                self._CACHE["ff6-dh"] = FF6DH.from_pretrained()
+            except RuntimeError as e:
+                raise ResourceError(str(e)) from e
+        return self._CACHE["ff6-dh"]
 
-    def compute(self, input_data: "AtomicInput", config: "TaskConfig"):
-        self.found(raise_error=True)
+    @staticmethod
+    def _dimer(mol: Molecule) -> Molecule:
+        """The two monomers without ghost atoms, or an error if the models do not apply to them.
 
-        import torch
-        from apnet_pt.ff6_dh import GROUPS, pack
+        QCMLForge itself ignores multiplicities, truncates charges and accepts untrained elements.
+        """
+        from apnet_pt.constants import ALLOWED_ELEMENTS
 
-        from qcengine.units import ureg
-
-        spec = input_data.specification
-        if spec.driver != "energy":
-            raise InputError(f"QCMLForge driver {spec.driver} not implemented. Only energy is available.")
-        unknown = set(spec.keywords) - {"group"}
+        monomers = [
+            (atoms[mol.real[atoms]], charge, multiplicity)
+            for atoms, charge, multiplicity in zip(mol.fragments, mol.fragment_charges, mol.fragment_multiplicities)
+            if mol.real[atoms].any()
+        ]
+        if len(monomers) != 2:
+            raise InputError(
+                f"QCMLForge AP-Net models need a molecule with two fragments of real atoms, not {len(monomers)}. "
+                "They return the interaction energy directly, so do not calculate the monomers."
+            )
+        atoms, charges, multiplicities = zip(*monomers)
+        if set(multiplicities) != {1}:
+            raise InputError(f"QCMLForge AP-Net models need singlet fragments, not multiplicities {multiplicities}.")
+        if not all(float(charge).is_integer() for charge in charges):
+            raise InputError(f"QCMLForge AP-Net models need integer fragment charges, not {charges}.")
+        order = np.concatenate(atoms)
+        unknown = set(mol.atomic_numbers[order].tolist()) - ALLOWED_ELEMENTS
         if unknown:
-            raise InputError(f"QCMLForge does not support keywords {sorted(unknown)}. Available: ['group']")
-        group = spec.keywords.get("group", GROUPS[0])
+            raise InputError(f"QCMLForge AP-Net models are not trained for atomic numbers {sorted(unknown)}.")
 
-        model = self.load_model(spec.model.method)
+        n_a = len(atoms[0])
+        return Molecule(
+            symbols=mol.symbols[order],
+            geometry=mol.geometry[order],
+            fragments=[np.arange(n_a), np.arange(n_a, len(order))],
+            fragment_charges=charges,
+            fragment_multiplicities=multiplicities,
+            fix_com=True,
+            fix_orientation=True,
+        )
 
-        # ghosts never reach the model; charge and multiplicity already describe the real atoms only
-        mol = input_data.molecule
+    def _apnet2(self, mol: Molecule, driver: str, weights: str = "qcmlforge") -> Dict[str, Any]:
+        dimer = self._dimer(mol)
+        members = [model.predict_qcel_mols([dimer])[0] for model in self.load_apnet2(weights)]
+        elst, exch, ind, disp = np.mean(members, axis=0) * ureg.conversion_factor("kcal/mol", "hartree")
+        total = float(elst + exch + ind + disp)
+        qcvars = {
+            "SAPT ELST ENERGY": float(elst),
+            "SAPT EXCH ENERGY": float(exch),
+            "SAPT IND ENERGY": float(ind),
+            "SAPT DISP ENERGY": float(disp),
+            "SAPT TOTAL ENERGY": total,
+            "CURRENT ENERGY": total,
+        }
+        return {"energy": total, "extras": {"qcvars": qcvars, "qcmlforge": {"weights": weights}}}
+
+    def _dapnet2(self, mol: Molecule, driver: str, m1: str = None) -> Dict[str, Any]:
+        from apnet_pt.pretrained_models import dapnet2_levels_of_theory_pretrained, dapnet2_model_predict
+
+        levels = dapnet2_levels_of_theory_pretrained()
+        if m1 not in levels:
+            raise InputError(f"QCMLForge dapnet2 needs keyword 'm1' from {levels}, not {m1!r}.")
+        m2 = "CCSD(T)/CBS/CP"
+        dimer = self._dimer(mol)
+        try:
+            energy = dapnet2_model_predict([dimer], m1, m2, compile=False, use_GPU=False)[0]
+        except RuntimeError as e:
+            raise ResourceError(str(e)) from e
+        energy = float(energy * ureg.conversion_factor("kcal/mol", "hartree"))
+        return {"energy": energy, "extras": {"qcmlforge": {"m1": m1, "m2": m2}}}
+
+    def _ff6_dh(self, mol: Molecule, driver: str, group: str = "omol25|wb97m-v/def2-tzvpd") -> Dict[str, Any]:
+        import torch
+        from apnet_pt.ff6_dh import pack
+
+        model = self.load_ff6_dh()
+        # charge and multiplicity already describe the real atoms only
         real = mol.real
         try:
             batch = pack(
@@ -117,18 +202,59 @@ class QCMLForgeHarness(ProgramHarness):
                 multiplicity=mol.molecular_multiplicity,
                 group=group,
             )
-            with torch.no_grad():
-                energy = model(batch, absolute=True).item()
+            if driver == "gradient":
+                energy, forces = model.energy_forces(batch)
+            else:
+                with torch.no_grad():
+                    energy = model(batch, absolute=True)
         except ValueError as e:  # unsupported element, charge, multiplicity or group
-            raise InputError(f"QCMLForge {spec.model.method}: {e}") from e
-        energy *= ureg.conversion_factor("eV", "hartree")
+            raise InputError(f"QCMLForge ff6-dh: {e}") from e
 
+        ret = {
+            "energy": energy.item() * ureg.conversion_factor("eV", "hartree"),
+            "extras": {"qcmlforge": {"group": group}},
+        }
+        if driver == "gradient":
+            ret["gradient"] = np.zeros_like(mol.geometry)
+            ret["gradient"][real] = -forces.numpy() * ureg.conversion_factor("eV/angstrom", "hartree/bohr")
+        return ret
+
+    def compute(self, input_data: "AtomicInput", config: "TaskConfig"):
+        self.found(raise_error=True)
+
+        # method: (function, keywords, drivers, provenance)
+        methods = {
+            "apnet2": (self._apnet2, {"weights"}, {"energy"}, "APNet2Model"),
+            "dapnet2": (self._dapnet2, {"m1"}, {"energy"}, "dAPNet2Model"),
+            "ff6-dh": (self._ff6_dh, {"group"}, {"energy", "gradient"}, "FF6DH"),
+        }
+        spec = input_data.specification
+        method = spec.model.method.lower()
+        if method not in methods:
+            raise InputError(f"QCMLForge method {spec.model.method} not recognized. Available: {sorted(methods)}")
+        evaluate, keywords, drivers, routine = methods[method]
+        driver = spec.driver.value
+        if driver not in drivers:
+            raise InputError(f"QCMLForge {method} driver {driver} not implemented. Available: {sorted(drivers)}")
+        unknown = set(spec.keywords) - keywords
+        if unknown:
+            raise InputError(f"QCMLForge {method} does not support keywords {sorted(unknown)}. Available: {keywords}")
+
+        mol = input_data.molecule
+        # QCMLForge prints while loading, but QCFractal reads the result from stdout.
+        # Do not discard the text, since it can include a download prompt.
+        with contextlib.redirect_stdout(sys.stderr):
+            ret = evaluate(mol, driver, **spec.keywords)
+
+        properties = {"return_energy": ret["energy"], "calcinfo_natom": len(mol.symbols)}
+        if driver == "gradient":
+            properties["return_gradient"] = ret["gradient"]
         return AtomicResult(
             input_data=input_data,
             molecule=mol,
             success=True,
-            properties={"return_energy": energy, "calcinfo_natom": len(mol.symbols)},
-            return_result=energy,
-            extras={"qcmlforge": {"group": group}},
-            provenance=Provenance(creator="QCMLForge", version=self.get_version(), routine="FF6DH"),
+            properties=properties,
+            return_result=ret[driver],
+            extras=ret["extras"],
+            provenance=Provenance(creator="QCMLForge", version=self.get_version(), routine=routine),
         )
