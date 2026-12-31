@@ -1,4 +1,5 @@
 import abc
+import json
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -66,8 +67,8 @@ class ProgramHarness(BaseModel, abc.ABC):
             * Return one entry per input, in order. Each entry may be anything that :meth:`compute` could return or,
               rather than raise, an exception instance. Results must have the ``input_data`` they were computed from.
             * Return an exception for a member that is found to be at fault, so that the user learns which it is. Raise
-              only if that isn't known. All members are then run again through :meth:`compute` to find out, except that
-              ``RandomError`` first retries the whole batch.
+              only if that isn't known. A returned ``RandomError`` retries that member alone. A raised ``RandomError``
+              retries the whole batch. A failed batch falls back to individual :meth:`compute` calls.
         """
         raise NotImplementedError(f"compute_batch is not implemented for {self.name}.")
 
@@ -76,7 +77,7 @@ class ProgramHarness(BaseModel, abc.ABC):
 
         By default, inputs must have identical specifications. Override to relax or tighten this.
         """
-        return input_data.specification.model_dump_json()
+        return json.dumps(input_data.specification.model_dump(mode="json"), sort_keys=True)
 
     @staticmethod
     @abc.abstractmethod

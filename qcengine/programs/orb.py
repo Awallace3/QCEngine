@@ -98,14 +98,15 @@ class ORBHarness(ProgramHarness):
         from qcengine.units import ureg
 
         specification = inputs[0].specification
-        method = specification.model.method
-        device = self.resolve_device(specification.keywords)
-        model, adapter = self.load_model(name=method, device=device)
-
         if specification.driver not in ["energy", "gradient"]:
-            raise InputError(
-                f"ORB can only compute energy and gradient driver methods. Requested {specification.driver} not supported."
-            )
+            message = f"ORB can only compute energy and gradient driver methods. Requested {specification.driver} not supported."
+            return [InputError(message) for _ in inputs]
+
+        device = self.resolve_device(specification.keywords)
+        try:
+            model, adapter = self.load_model(name=specification.model.method, device=device)
+        except InputError as exc:
+            return [InputError(exc.raw_message, extras=exc.extras) for _ in inputs]
 
         # ORB may either raise for the whole batch or return a meaningless energy for these
         results = [self._check_geometry(input_data) for input_data in inputs]

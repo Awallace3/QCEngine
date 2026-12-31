@@ -70,37 +70,16 @@ To run many inputs with the same program, pass them to ``compute_batch``:
     >>> [ret.success for ret in rets]
     [True, False, True]
 
-There is always one result or ``FailedOperation`` per input, in order, equivalent to calling ``compute`` on each up to
-the numerical precision of the program. Inputs may differ in every respect, including specification and schema version.
-All run in the current process, one batch after another, with ``task_config`` as the budget for the whole call.
+Each input gets a result or ``FailedOperation`` in its original position. Compatible inputs share a native batch
+when the harness supports it. Other inputs run through ``compute`` individually. Batches run sequentially in the
+current process and share the resource budget in ``task_config``.
 
-Programs with native batching receive compatible inputs together. How many at a time defaults to a recommendation,
-``qcng.get_program("orb").default_batch_size``. Set the ``max_batch_size`` argument to go below or above it. Larger
-batches may be faster but need more memory, in proportion to the size of the molecules. They may also change results slightly. For ORB, see the precision note in its harness.
+ORB defaults to 16 molecules. Use ``max_batch_size`` to request more or fewer, or 1 to disable batching.
+Larger batches need more memory and may change the last digits of an energy. If a whole batch fails, QCEngine
+tries its members individually. Later batches still use the requested size, so lower it after a memory error.
 
-For programs without native batching, ``default_batch_size`` is 1, and ``compute_batch`` runs ``compute`` on each input
-regardless of ``max_batch_size``. That saves repeated startup only for programs that QCEngine runs within its own
-process.
-
-If a native batch fails as a whole, ``compute_batch`` runs its inputs again one at a time to find which are responsible.
-Good inputs still return results, and a warning summarizes what happened::
-
-    orb batch of 16 inputs failed with: RuntimeError: ...
-    15 succeed alone. Responsible: input 3 (id 'dimer-3', C2H6O).
-
-Each input at fault returns a ``FailedOperation`` with its own error. To collect them:
-
-.. code:: python
-
-   >>> [r.error.extras["batch"]["index"] for r in ret
-   ...  if not r.success and (r.error.extras or {}).get("batch", {}).get("responsible")]
-   [3]
-
-``responsible`` is None rather than True if it can't be determined, because every input fails alone or because the
-program stopped working in this process, as after some GPU errors. Try those again in a new process. If every input
-succeeds alone, the batch itself was the problem, usually by running out of memory, and a lower ``max_batch_size`` avoids
-the repeated work. The error is then kept as ``batch_error`` in the provenance of each result. A crash of the Python
-process itself can't be handled here.
+Successful retries record the batch error in ``provenance.batch_error``. Failed retries keep their own error
+and the batch details in ``error.extras["batch"]``. See :func:`~qcengine.compute_batch` for retry and reporting rules.
 
 Results
 -------

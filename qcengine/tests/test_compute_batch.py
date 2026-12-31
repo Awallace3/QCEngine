@@ -1,7 +1,6 @@
 """
 Tests of qcng.compute_batch with a toy harness, whose energy is the nuclear repulsion, that logs every dispatch
 """
-import contextlib
 import copy
 import sys
 
@@ -11,7 +10,7 @@ import qcelemental as qcel
 from qcelemental.models.v2 import AtomicInput, AtomicResult, FailedOperation
 
 import qcengine as qcng
-from qcengine.exceptions import InputError, RandomError
+from qcengine.exceptions import InputError, RandomError, ResourceError
 from qcengine.testing import uusing
 
 py314_v1 = pytest.mark.skipif(sys.version_info >= (3, 14), reason="QCSchema v1 not available for Py >=3.14")
@@ -72,7 +71,7 @@ class ToyHarness(qcng.programs.ProgramHarness):
         for inp in inputs:
             try:
                 outputs.append(self.evaluate(inp))
-            except InputError as exc:
+            except (InputError, RandomError) as exc:
                 outputs.append(exc)
         return self.break_batch(outputs) if self.break_batch else outputs
 
@@ -271,30 +270,50 @@ def fail_together(outputs):
     return outputs
 
 
+def test_repeat_input_preserves_config(toy):
+    inp = AtomicInput(**make_input(0, extras={"_qcengine_local_config": {"ncores": 1}}))
+    qcng.compute_batch([inp, inp], "toybatch", max_batch_size=1, task_config={"ncores": 2})
+    assert [c.ncores for c in toy.configs] == [1, 1]
+
+
+def test_keyword_order(toy):
+    qcng.compute_batch([make_input(0, a=1, b=2), make_input(1, b=2, a=1)], "toybatch")
+    assert toy.dispatches == [["0", "1"]]
+
+
+def test_isolation_preserves_local_config(toy):
+    """Retesting a good input after a failure must use its original resource limits."""
+    local = {"_qcengine_local_config": {"ncores": 1}}
+    inputs = [AtomicInput(**make_input(i, extras=local, fail_ids=["1"])) for i in range(2)]
+    toy.break_batch = fail_together
+    qcng.compute_batch(inputs, "toybatch", task_config={"ncores": 4})
+
+    assert toy.dispatches == [["0", "1"], ["0"], ["1"], ["0"]]
+    assert all(config.ncores == 1 for config in toy.configs)
+    assert all(inp.specification.extras == local for inp in inputs)
+
+
 @pytest.mark.parametrize("bad", [["0"], ["1"], ["3"], ["0", "2"], ["2", "3"]])
-def test_isolate_responsible(toy, bad):
+def test_isolate_responsible(toy, bad, caplog):
     """If a batch fails as a whole, good members are saved and each bad one is identified"""
     toy.break_batch = fail_together
     inputs = [make_input(9, solo=True), *(make_input(i, fail_ids=bad) for i in range(8))]
-    with pytest.warns(UserWarning, match="toybatch batch of 4 inputs failed") as record:
-        ret = qcng.compute_batch(inputs, "toybatch")
+    ret = qcng.compute_batch(inputs, "toybatch")
 
     # members are rerun once, plus a check that the program still works if the last one failed
     assert toy.dispatches[:5] == [list("0123"), ["0"], ["1"], ["2"], ["3"]]
     check = [[min(set("0123") - set(bad))]] if "3" in bad else []
     assert toy.dispatches[5:] == check + [list("4567"), ["9"]]
 
-    summary = str(record[0].message)
-    assert len(record) == 1 and "RuntimeError: toy tensor error" in summary
-    assert f"{4 - len(bad)} succeed alone. Responsible: " in summary
-    assert record[0].filename == __file__
+    summary = caplog.messages[-1]
+    assert "toybatch batch of 4 inputs failed with: RuntimeError: toy tensor error" in summary
     for i, r in enumerate(ret[1:5]):
         label = f"input {i + 1} (id '{i}', H2)"
         assert (label in summary) == (str(i) in bad)
         if str(i) in bad:
             assert r.error.error_type == "input_error"
             assert f"toy rejects {i}" in r.error.error_message
-            assert "I" + label[1:] + " is responsible" in r.error.error_message
+            assert f"{label} also failed alone" in r.error.error_message
             assert "toy tensor error" in r.error.error_message
             expected = {"index": i + 1, "size": 4, "error": "RuntimeError: toy tensor error", "responsible": True}
             assert r.error.extras["batch"] == expected
@@ -313,8 +332,7 @@ def test_isolate_combination(toy):
         raise MemoryError("toy out of memory")
 
     toy.break_batch = explode
-    with pytest.warns(UserWarning, match="All succeed alone.*lower max_batch_size"):
-        ret = qcng.compute_batch([make_input(i) for i in range(3)], "toybatch")
+    ret = qcng.compute_batch([make_input(i) for i in range(3)], "toybatch")
 
     assert toy.dispatches == [list("012"), ["0"], ["1"], ["2"]]
     assert [r.return_result for r in ret] == [energy(i) for i in range(3)]
@@ -324,12 +342,11 @@ def test_isolate_combination(toy):
 def test_isolate_shared_cause(toy):
     """No input is blamed if all fail alone, too"""
     toy.break_batch = fail_together
-    with pytest.warns(UserWarning, match="could not be determined"):
-        ret = qcng.compute_batch([make_input(i, fail_ids=["0", "1"]) for i in range(2)], "toybatch")
+    ret = qcng.compute_batch([make_input(i, fail_ids=["0", "1"]) for i in range(2)], "toybatch")
 
     for r in ret:
         assert r.error.extras["batch"]["responsible"] is None
-        assert "Can't tell" in r.error.error_message and "all 2 inputs also fail alone" in r.error.error_message
+        assert "toy tensor error" in r.error.error_message
 
 
 def test_isolate_broken_process(toy, monkeypatch):
@@ -343,14 +360,13 @@ def test_isolate_broken_process(toy, monkeypatch):
 
     monkeypatch.setattr(ToyHarness, "evaluate", fragile)
     toy.break_batch = fail_together
-    with pytest.warns(UserWarning, match="1 succeed alone.*could not be determined"):
-        ret = qcng.compute_batch([make_input(i, fail_ids=["1"]) for i in range(4)], "toybatch")
+    ret = qcng.compute_batch([make_input(i, fail_ids=["1"]) for i in range(4)], "toybatch")
 
-    assert toy.dispatches == [list("0123"), ["0"], ["1"], ["2"], ["3"], ["0"]]
+    assert toy.dispatches == [list("0123"), ["0"], ["1"], ["2"], ["3"]]
     assert ret[0].return_result == energy(0)
     for r in ret[1:]:
         assert r.error.extras["batch"]["responsible"] is None
-        assert "no longer works in this process" in r.error.error_message
+        assert "toy device lost" in r.error.error_message
 
 
 @pytest.mark.parametrize("return_dict", [False, True])
@@ -362,8 +378,7 @@ def test_isolate_matches_scalar(toy, return_version, return_dict):
     kwargs = {"return_version": return_version, "return_dict": return_dict}
     scalar = [qcng.compute(copy.deepcopy(inp), "toybatch", **kwargs) for inp in inputs]
     toy.break_batch = fail_together
-    with pytest.warns(UserWarning, match="Responsible: input 1"):
-        batch = qcng.compute_batch(inputs, "toybatch", **kwargs)
+    batch = qcng.compute_batch(inputs, "toybatch", **kwargs)
 
     for b, s in zip(batch, scalar):
         assert type(b) is type(s)
@@ -380,6 +395,49 @@ def test_isolate_matches_scalar(toy, return_version, return_dict):
         assert qcel.testing.compare_recursive(s, b)
 
 
+@pytest.mark.parametrize("retries, glitches", [(0, 1), (1, 1), (2, 2), (1, 2)])
+def test_member_retry(toy, monkeypatch, retries, glitches):
+    """Only the affected member uses the remaining retries."""
+    evaluate = ToyHarness.evaluate
+
+    def flaky(self, inp):
+        if inp.id == "1" and len(self.dispatches) <= glitches:
+            raise RandomError("temporary")
+        return evaluate(self, inp)
+
+    monkeypatch.setattr(ToyHarness, "evaluate", flaky)
+    results = qcng.compute_batch([make_input(i) for i in range(3)], "toybatch", task_config={"retries": retries})
+    assert toy.dispatches == [["0", "1", "2"]] + [["1"]] * min(retries, glitches)
+    assert [r.success for r in results] == [True, retries >= glitches, True]
+    if results[1].success:
+        assert results[1].provenance.retries == glitches
+        assert results[1].return_result == energy(1)
+    else:
+        assert results[1].error.error_type == "random_error"
+
+
+@pytest.mark.parametrize("error", [RandomError, ResourceError])
+@pytest.mark.filterwarnings("error")
+def test_inconclusive_failure(toy, monkeypatch, error):
+    """An unrelated failure during recovery doesn't establish the cause of a batch failure."""
+    evaluate = ToyHarness.evaluate
+
+    def flaky(self, inp):
+        if inp.id == "1" and len(self.dispatches) > 1:
+            raise error("transient")
+        return evaluate(self, inp)
+
+    def too_large(outputs):
+        raise MemoryError("too large")
+
+    toy.break_batch = too_large
+    monkeypatch.setattr(ToyHarness, "evaluate", flaky)
+    results = qcng.compute_batch([make_input(i) for i in range(3)], "toybatch")
+    assert [r.success for r in results] == [True, False, True]
+    assert results[1].error.extras["batch"]["responsible"] is None
+    assert "transient" in results[1].error.error_message
+
+
 @pytest.mark.parametrize("retries, nfail, success", [(0, 1, False), (2, 2, True), (1, 2, False)])
 def test_random_error_retries(toy, retries, nfail, success):
     def flaky(outputs):
@@ -388,9 +446,7 @@ def test_random_error_retries(toy, retries, nfail, success):
         return outputs
 
     toy.break_batch = flaky
-    expected_warning = contextlib.nullcontext() if success else pytest.warns(UserWarning, match="toy glitch")
-    with expected_warning:
-        ret = qcng.compute_batch([make_input(0), make_input(1)], "toybatch", task_config={"retries": retries})
+    ret = qcng.compute_batch([make_input(0), make_input(1)], "toybatch", task_config={"retries": retries})
 
     assert toy.dispatches[: retries + 1] == [["0", "1"]] * (min(retries, nfail) + 1)
     assert [r.return_result for r in ret] == [energy(0), energy(1)]
@@ -412,8 +468,7 @@ def test_random_error_retries(toy, retries, nfail, success):
 def test_unmatched_output(toy, tamper, message):
     """None of a harness's results are used if they can't be matched to inputs"""
     toy.break_batch = tamper
-    with pytest.warns(UserWarning, match=message):
-        ret = qcng.compute_batch([make_input(i) for i in range(4)], "toybatch")
+    ret = qcng.compute_batch([make_input(i) for i in range(4)], "toybatch")
 
     assert toy.dispatches == [list("0123"), ["0"], ["1"], ["2"], ["3"]]
     assert [r.return_result for r in ret] == [energy(i) for i in range(4)]
@@ -453,6 +508,33 @@ def test_failed_operation_entry(toy):
     assert [r.success for r in ret] == [True, False]
     assert ret[1].error.error_type == "convergence_error"
     assert ret[1].input_data.id == "1"
+
+
+def test_failed_operation_dict_input(toy):
+    """A failed operation can echo a serialized input, including one from the wrong slot."""
+
+    def failure(result):
+        return FailedOperation(
+            input_data=result.input_data.model_dump(),
+            error={"error_type": "convergence_error", "error_message": "toy diverged"},
+        )
+
+    toy.break_batch = lambda out: [failure(out[0]), failure(out[0])]
+    first, second = qcng.compute_batch([make_input(0), make_input(1)], "toybatch")
+
+    assert first.error.error_type == "convergence_error"
+    assert "out of order" in second.error.error_message
+    assert second.input_data.id == "1"
+
+
+@pytest.mark.parametrize("echo", [{"id": "1"}, make_input(1, version=1)])
+def test_failed_operation_partial_input(toy, echo):
+    failure = FailedOperation(input_data=echo, error={"error_type": "convergence_error", "error_message": "diverged"})
+    toy.break_batch = lambda out: [out[0], failure]
+    _, result = qcng.compute_batch([make_input(0), make_input(1)], "toybatch")
+    assert result.error.error_type == "convergence_error"
+    assert result.error.error_message == "diverged"
+    assert result.input_data.id == "1"
 
 
 def test_unconvertible_result(toy, monkeypatch):
@@ -499,6 +581,28 @@ def test_raise_error(toy, together):
 def test_misuse(inputs, kwargs, error):
     with pytest.raises(error):
         qcng.compute_batch(inputs, "toybatch", **kwargs)
+
+
+@pytest.mark.parametrize("driver", ["hessian", "energy"])
+def test_orb_bad_specification(monkeypatch, driver):
+    from qcengine.programs.orb import ORBHarness
+
+    loads = []
+
+    def missing(self, name, device):
+        loads.append(name)
+        raise InputError("unknown model")
+
+    monkeypatch.setattr(ORBHarness, "found", staticmethod(lambda raise_error=False: True))
+    monkeypatch.setattr(ORBHarness, "resolve_device", staticmethod(lambda keywords: "cpu"))
+    monkeypatch.setattr(ORBHarness, "load_model", missing)
+    inputs = [make_input(i) for i in range(3)]
+    for inp in inputs:
+        inp["specification"]["driver"] = driver
+    results = qcng.compute_batch(inputs, "orb")
+    assert loads == ([] if driver == "hessian" else ["toy"])
+    assert all(r.error.error_type == "input_error" for r in results)
+    assert all("batch" not in (r.error.extras or {}) for r in results)
 
 
 @uusing("orb")
@@ -566,8 +670,7 @@ def test_orb_out_of_memory(monkeypatch):
 
     monkeypatch.setattr(model, "predict", limited)
     inputs = [{**make_input(0.4 + 0.1 * i), "specification": spec} for i in range(3)]
-    with pytest.warns(UserWarning, match="All succeed alone"):
-        ret = qcng.compute_batch(inputs, "orb")
+    ret = qcng.compute_batch(inputs, "orb")
 
     assert all(r.success for r in ret)
     assert ret[0].provenance.batch_error.startswith("ResourceError: ORB ran out of GPU memory for 3 molecule(s)")

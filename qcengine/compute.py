@@ -2,6 +2,7 @@
 Integrates the computes together
 """
 import gc
+import logging
 import os
 import sys
 import time
@@ -39,6 +40,16 @@ def _process_failure_and_return(model, return_dict, raise_error):
             return model
     else:
         return False
+
+
+def _prepare_config(input_data, task_config):
+    """Resolve local overrides without removing them from an input that may be run again."""
+    spec = input_data.specification
+    if "_qcengine_local_config" in spec.extras:
+        extras = spec.extras.copy()
+        task_config = {**(task_config or {}), **extras.pop("_qcengine_local_config")}
+        input_data = input_data.model_copy(update={"specification": spec.model_copy(update={"extras": extras})})
+    return input_data, get_config(task_config=task_config)
 
 
 def compute(
@@ -211,12 +222,7 @@ def compute(
                 return_version = 2
                 raise RuntimeError(_MSG314)
 
-        # Build out task_config
-        if task_config is None:
-            task_config = {}
-        input_engine_options = input_data.specification.extras.pop("_qcengine_local_config", {})
-        task_config = {**task_config, **input_engine_options}
-        config = get_config(task_config=task_config)
+        input_data, config = _prepare_config(input_data, task_config)
 
         # Set environment parameters and execute
         with environ_context(config=config):
@@ -272,7 +278,8 @@ def compute_batch(
     task_config
         A dictionary of local configuration options corresponding to a TaskConfig object. This is the budget for the
         whole call: batches run one after another and each may use all of it. A native batch is retried as a unit, up
-        to ``retries`` times, if the harness raises ``RandomError``.
+        to ``retries`` times, if the harness raises ``RandomError``. A ``RandomError`` returned for one input uses
+        that input's remaining retries alone. If the whole batch fails, each scalar fallback gets its own retry budget.
     return_dict
         Returns dictionary serializations instead of models. See :func:`compute`.
     return_version
@@ -287,17 +294,16 @@ def compute_batch(
     results
         One result or FailedOperation per input, in input order, each as :func:`compute` would return it. For results
         from a native batch, provenance has the additional fields ``batch_size`` and ``batch_wall_time``, and
-        ``wall_time`` is an equal share of the latter.
+        ``wall_time`` is an equal share of the latter plus any time spent retrying that input alone.
 
     Notes
     -----
-    If a native batch fails as a whole, its inputs are run again one at a time to find which are responsible, and a
-    warning gives the outcome. Inputs that succeed alone return their results, with the batch's error as
-    ``provenance.batch_error``. For the others, ``error.error_message`` has the input's own error and that of the
-    batch, and ``error.extras["batch"]`` has the ``index`` among ``inputs``, the ``size`` and ``error`` of the batch,
-    and ``responsible``. The last is True if the input is at fault or None if that can't be determined because nothing
-    works alone, or nothing works any longer in this process. With ``raise_error``, the first input to fail alone
-    raises its own error, with notes that identify the input and the batch's error.
+    If a whole batch fails, its members run individually and a log message summarizes the outcome. Successful
+    results keep the batch error in ``provenance.batch_error``. Failures keep their own error and store the original
+    input index, batch size and batch error in ``error.extras["batch"]``. Its ``responsible`` field is True for an
+    input or convergence error observed alone when a later calculation succeeds, and None otherwise. This flag
+    describes the scalar failure, not the cause of the batch failure. With ``raise_error``, an exception identifies
+    the input and the original batch error.
 
     .. versionadded:: 0.53.0
 
@@ -393,12 +399,7 @@ def _plan_native_batches(
                     continue
                 version = QCEL_V1V2_SHIM_CODE
 
-            # take out the local config without altering the caller's input
-            spec = model.specification
-            extras = dict(spec.extras)
-            config = get_config(task_config={**(task_config or {}), **extras.pop("_qcengine_local_config", {})})
-            model = model.model_copy(update={"specification": spec.model_copy(update={"extras": extras})})
-
+            model, config = _prepare_config(model, task_config)
             key = executor.batch_key(model)
         except Exception:
             continue
@@ -447,33 +448,45 @@ def _compute_native_batch(
 
     results = []
     for item, output in zip(batch, outputs):
+        details = shared.copy()
         with _naming_input(item.index, item.model), compute_wrapper(
             capture_output=False, raise_error=raise_error
         ) as metadata:
+            # A returned RandomError belongs to this member. Never replay successful neighbors.
+            while isinstance(output, RandomError) and details["retries"] < config.retries:
+                details["retries"] += 1
+                start = time.time()
+                try:
+                    with environ_context(config=config):
+                        output = executor.compute(item.model, config)
+                except RandomError as exc:
+                    output = exc
+                finally:
+                    details["wall_time"] += time.time() - start
+
             # finishing is guarded, too, so that one bad output can't take down its neighbors
             result = handle_output_metadata(
                 _check_batch_output(output, item, executor.name),
-                {**metadata, **shared},
+                {**metadata, **details},
                 raise_error=raise_error,
                 return_dict=return_dict,
                 convert_version=item.return_version,
             )
         if not metadata["success"]:
-            result = item.fail({**metadata, **shared}, return_dict)
+            result = item.fail({**metadata, **details}, return_dict)
         results.append(result)
 
     return results, None
 
 
 def _isolate_failure(program: str, batch: List[_BatchItem], error: str, run_alone: Callable[[int], Any]) -> List[Any]:
-    """Run the members of a failed batch one at a time to save the good ones and find which are responsible."""
+    """Recover each member independently and attach the original batch error."""
 
     def succeeded(result):
         return result["success"] if isinstance(result, dict) else result.success
 
     gc.collect()  # the failed batch may have left, e.g., arrays on a GPU in reference cycles
     size = len(batch)
-    labels = [_label(item.index, item.model) for item in batch]
     results = []
     for item in batch:
         try:
@@ -482,31 +495,27 @@ def _isolate_failure(program: str, batch: List[_BatchItem], error: str, run_alon
             _add_note(exc, f"This input was run alone because its batch of {size} failed with: {error}")
             raise
 
-    good = [i for i, result in enumerate(results) if succeeded(result)]
-    # A failure is the input's own fault only if the process still works afterwards. That's known if a later input
-    # succeeded. Otherwise, repeat a good one to find out.
-    proven = good[-1] if good else -1
-    if good and proven < size - 1 and succeeded(run_alone(batch[good[0]].index)):
-        proven = size
-
-    responsible = []
-    for i, (item, label, result) in enumerate(zip(batch, labels, results)):
+    good = {i for i, result in enumerate(results) if succeeded(result)}
+    last_good = max(good, default=-1)
+    checked = False
+    failures = []
+    for i, (item, result) in enumerate(zip(batch, results)):
         if i in good:
             results[i] = _amend(result, "provenance", batch_error=error)
             continue
-        if i < proven:
-            responsible.append(label)
-            verdict = f"{label[0].upper()}{label[1:]} is responsible: it fails alone, unlike {len(good)} others."
-        elif good:
-            verdict = f"Can't tell if {label} is responsible: {program} no longer works in this process."
-        else:
-            verdict = (
-                f"Can't tell if {label} is responsible: all {size} inputs also fail alone. The cause may be something "
-                "they share, such as the specification, installation, or state of this process."
-            )
+
+        label = _label(item.index, item.model)
+        failures.append(label)
         old = result["error"] if isinstance(result, dict) else result.error.model_dump()
-        note = f"{verdict} It was run alone because its {program} batch of {size} failed with: {error}"
-        batch_info = {"index": item.index, "size": size, "error": error, "responsible": True if i < proven else None}
+        specific = old["error_type"] in ("input_error", "convergence_error")
+        # Only recheck the process if a later success could make this failure conclusive.
+        if specific and good and i > last_good and not checked:
+            checked = True
+            if succeeded(run_alone(batch[min(good)].index)):
+                last_good = size
+        conclusive = specific and i < last_good
+        batch_info = {"index": item.index, "size": size, "error": error, "responsible": True if conclusive else None}
+        note = f"The calculation for {label} also failed alone after its {program} batch of {size} failed with: {error}"
         results[i] = _amend(
             result,
             "error",
@@ -514,13 +523,10 @@ def _isolate_failure(program: str, batch: List[_BatchItem], error: str, run_alon
             extras={**(old.get("extras") or {}), "batch": batch_info},
         )
 
-    if len(good) == size:
-        summary = "All succeed alone, so the combination is at fault. If it was too large, lower max_batch_size."
-    elif responsible:
-        summary = f"{len(good)} succeed alone. Responsible: {', '.join(responsible)}."
-    else:
-        summary = f"{len(good)} succeed alone. The inputs responsible, if any, could not be determined."
-    warnings.warn(f"{program} batch of {size} inputs failed with: {error}\n{summary}", stacklevel=3)
+    summary = (
+        "Also failed alone: " + ", ".join(failures) if failures else "All succeeded alone. Try a lower max_batch_size."
+    )
+    logging.getLogger(__name__).warning("%s batch of %d inputs failed with: %s\n%s", program, size, error, summary)
     return results
 
 
@@ -568,13 +574,15 @@ def _check_batch_output(output, item: _BatchItem, program: str):
     if not isinstance(output, (AtomicResult, FailedOperation)):
         raise UnknownError(f"{program} batch returned a {type(output).__name__}, not a v2 result, for an input.")
 
-    if isinstance(output, FailedOperation) and output.input_data is None:
-        return output.model_copy(update={"input_data": item.model})
-
     echo = output.input_data
-    if isinstance(echo, AtomicInput) and echo is not item.model:
-        if echo.model_dump_json() != item.model.model_dump_json():
-            raise UnknownError(f"{program} batch returned the result of another input; outputs may be out of order.")
+    if isinstance(output, FailedOperation) and not isinstance(echo, AtomicInput):
+        # Partial or legacy error payloads cannot establish a mismatch. Keep the harness error.
+        try:
+            echo = AtomicInput.model_validate(echo)
+        except ValueError:
+            return output.model_copy(update={"input_data": item.model})
+    if echo is not item.model and echo.model_dump_json() != item.model.model_dump_json():
+        raise UnknownError(f"{program} batch returned the result of another input; outputs may be out of order.")
     return output
 
 

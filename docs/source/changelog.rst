@@ -51,12 +51,15 @@ New Features
 - Add ``qcng.compute_batch`` to run many inputs in one process and return one ordered
   result or ``FailedOperation`` for each. Harnesses may opt in to receiving compatible inputs
   together through ``default_batch_size``, ``batch_key``, and ``compute_batch``. Others are run
-  one input at a time. If a native batch fails as a whole, its inputs are rerun alone to identify
-  those responsible.
+  one input at a time. If a native batch fails, QCEngine retries its members individually.
 
 Enhancements
 ++++++++++++
 - ORB -- Evaluate molecules together through ``qcng.compute_batch``, by default 16 at a time.
+
+Bug Fixes
++++++++++
+- Preserve per-input resource overrides when reusing a QCSchema input across calls.
 - ORB -- Raise an error for coordinates or predictions that are NaN or infinite, and report running
   out of GPU memory as a ``ResourceError``.
 
