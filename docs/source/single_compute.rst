@@ -59,6 +59,28 @@ By default, the job returns a QCSchema Result of the same ``schema_version`` as 
     >>> ret = qcng.compute(inp, "psi4", return_version=2)
 
 
+Many Inputs
+-----------
+
+To run many inputs with the same program, pass them to ``compute_batch``:
+
+.. code:: python
+
+    >>> rets = qcng.compute_batch([inp1, inp2, inp3], "orb", task_config={"memory": 8, "ncores": 4})
+    >>> [ret.success for ret in rets]
+    [True, False, True]
+
+Each input gets a result or ``FailedOperation`` in its original position. Compatible inputs share a native batch
+when the harness supports it. Other inputs run through ``compute`` individually. Batches run sequentially in the
+current process and share the resource budget in ``task_config``.
+
+ORB defaults to 16 molecules. Use ``max_batch_size`` to request more or fewer, or 1 to disable batching.
+Larger batches need more memory and may change the last digits of an energy. If a whole batch fails, QCEngine
+tries its members individually. Later batches still use the requested size, so lower it after a memory error.
+
+Successful retries record the batch error in ``provenance.batch_error``. Failed retries keep their own error
+and the batch details in ``error.extras["batch"]``. See :func:`~qcengine.compute_batch` for retry and reporting rules.
+
 Results
 -------
 

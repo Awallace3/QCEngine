@@ -244,23 +244,28 @@ class Psi4Harness(ProgramHarness):
                 if use_psiapi_mode:
                     import psi4
 
-                    orig_scr = psi4.core.IOManager.shared_object().get_default_path()
+                    scratch = psi4.core.IOManager.shared_object()
+                    orig_scr = scratch.get_default_path()
                     psi4.core.set_num_threads(config.ncores, quiet=True)
                     psi4.set_memory(f"{config.memory}GiB", quiet=True)
-                    # psi4.core.IOManager.shared_object().set_default_path(str(tmpdir))
-                    if pversion < parse_version("1.6"):  # adjust to where DDD merged
-                        # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
-                        #   session*, session could unexpectedly get its own files cleaned away.
-                        output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
-                    else:
-                        output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
-                            input_model_v1or2, postclean=False
-                        ).model_dump()
+                    # psi4 leaves its output and orbitals behind, which would pile up in a long-lived process. It can't
+                    #   reuse them in a later call since their names are unique to each call.
+                    scratch.set_default_path(str(tmpdir))
+                    try:
+                        if pversion < parse_version("1.6"):  # adjust to where DDD merged
+                            # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
+                            #   session*, session could unexpectedly get its own files cleaned away.
+                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
+                        else:
+                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
+                                input_model_v1or2, postclean=False
+                            ).model_dump()
+                    finally:
+                        scratch.set_default_path(orig_scr)
                     # success here means execution returned. output_data may yet be qcel.models.AtomicResult or qcel.models.FailedOperation
                     success = True
                     if output_data_v1or2.get("success", False):  # uhoh, v2 can't be False? or maybe ok b/c assume false
                         output_data_v1or2["extras"]["psiapi_evaluated"] = True
-                    psi4.core.IOManager.shared_object().set_default_path(orig_scr)
                 else:
                     run_cmd = [
                         which("psi4"),
