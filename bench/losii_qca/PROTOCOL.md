@@ -63,4 +63,6 @@ Compared with replicate 3's C (stock Psi4, same GPU model, same work, run a day 
 - Scratch: 0 files left between records (stock: 2 per record).
 - Host heap in use: slope below 0.1 MiB per record after record 100. RSS is reported, since malloc may keep freed memory.
 - Energies within 1e-7 Eh of A and C; anything above 1e-9 Eh is examined against run-to-run noise.
+A second E run, added later the same day after only replicate 1's A and B had finished, uses an A100 80GB and belongs to replicate 1.
+It builds the same patched source first, in the same job, because the CPU queue estimated a four-day wait; the window starts after the build.
 Throughput against C is reported, but it is one run against one run on different days, so only a large change would mean anything.

@@ -35,4 +35,4 @@ eval "$($BUILD/stage/bin/psi4 --psiapi)"
 python -c "import psi4; assert psi4.core.__file__.startswith('$BUILD'), psi4.core.__file__; assert psi4.addons('cuest'); print('IMPORT_OK', psi4.__version__)"
 echo $PSI_PIN > $BUILD/BUILD_OK; echo "BUILD_OK $PSI_PIN"
 # The patch's own scratch tests need no GPU. A failure here is reported, not hidden, and does not undo the build.
-export PSI_SCRATCH=${TMPDIR:-/tmp}; cd $PSI_SCRATCH; python -m pytest -q -p no:cacheprovider $ROOT/tests/pytests/test_qcschema_scratch.py || echo "SCRATCH_TESTS_FAILED rc=$?"
+export PSI_SCRATCH=${TMPDIR:-/tmp}; cd $PSI_SCRATCH; timeout 240 python -m pytest -q -p no:cacheprovider $ROOT/tests/pytests/test_qcschema_scratch.py || echo "SCRATCH_TESTS_FAILED rc=$?"
