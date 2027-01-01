@@ -62,6 +62,8 @@ Bug Fixes
 - Preserve per-input resource overrides when reusing a QCSchema input across calls.
 - ORB -- Raise an error for coordinates or predictions that are NaN or infinite, and report running
   out of GPU memory as a ``ResourceError``.
+- Psi4 -- Run ``psiapi`` calculations in their own scratch directory so that they leave no files
+  behind.
 
 
 .. _`sec:cl0520`:

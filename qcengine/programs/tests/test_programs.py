@@ -134,6 +134,46 @@ def test_psi4_interactive_task(schema_versions, request):
 
 
 @uusing("psi4")
+def test_psi4_interactive_scratch(tmp_path, monkeypatch):
+    """Calculations within one process leave no files behind and restore the session's scratch directory"""
+    import psi4
+
+    inputs = [
+        {
+            "schema_version": 2,
+            "molecule": qcng.get_molecule("water", return_dict=True),
+            "specification": {
+                "driver": "energy",
+                "model": {"method": "SCF", "basis": basis},
+                "keywords": {"scf_type": "df"},
+                "extras": {"psiapi": True},
+            },
+        }
+        for basis in ["sto-3g", "not-a-basis", "sto-3g"]
+    ]
+    scratch = psi4.core.IOManager.shared_object()
+    original = scratch.get_default_path()
+    scratch.set_default_path(str(tmp_path))
+    session = scratch.get_default_path()
+    try:
+        ret = qcng.compute_batch(inputs, "psi4", return_version=2)
+        assert [r.success for r in ret] == [True, False, True]
+        assert ret[0].return_result == pytest.approx(ret[2].return_result, abs=1e-8)
+        assert list(tmp_path.iterdir()) == []
+        assert scratch.get_default_path() == session
+
+        def crash(*args, **kwargs):
+            raise RuntimeError("crash in psi4")
+
+        monkeypatch.setattr(psi4.schema_wrapper, "run_qcschema", crash)
+        ret = qcng.compute(inputs[0], "psi4", return_version=2)
+        assert "crash in psi4" in ret.error.error_message
+        assert scratch.get_default_path() == session
+    finally:
+        scratch.set_default_path(original)
+
+
+@uusing("psi4")
 def test_psi4_wavefunction_task(schema_versions, request):
     models, retver, _ = schema_versions
 
