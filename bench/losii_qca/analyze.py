@@ -74,7 +74,7 @@ def load(d, root):
         if row["counted"]:
             if not (row["converged"] and row["cuest_jk"] and not row["cpu_jk"]):
                 problems.append(f"record {r}: converged={row['converged']} cuest={row['cuest_jk']} cpu_jk={row['cpu_jk']}")
-            if row["inprocess"] != (w["arm"] in "CD"):
+            if row["inprocess"] != (w["arm"] in "CDE"):
                 problems.append(f"record {r}: wrong route, inprocess={row['inprocess']}")
     got = [x["ordinal"] for x in rows if x["ordinal"]]
     known = [x["pos"] for x in rows if x["ordinal"]]

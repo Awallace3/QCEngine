@@ -66,3 +66,10 @@ Compared with replicate 3's C (stock Psi4, same GPU model, same work, run a day 
 A second E run, added later the same day after only replicate 1's A and B had finished, uses an A100 80GB and belongs to replicate 1.
 It builds the same patched source first, in the same job, because the CPU queue estimated a four-day wait; the window starts after the build.
 Throughput against C is reported, but it is one run against one run on different days, so only a large change would mean anything.
+
+## Timing check of the PR #105 fix, added 2026-12-31 after the H100 run of E
+E on the H100 finished 373 dimers against C's 408, and Psi4's own time per dimer was 8.8% longer. The two runs used different H100s a
+day apart, so they cannot say whether the fix costs time. `ab.sbatch` alternates stock and patched Psi4 (S P P S S P P S) on one GPU,
+25 dimers in order per block, each block a new process. Measure: wall per dimer, averaged over the four blocks of each version,
+dimer 1 of each block left out. Fixed before the run: a patched/stock ratio with its 95% interval inside 0.98-1.02 means no cost that
+matters; an interval wholly above 1.02 means the fix costs time; anything else stays open.
