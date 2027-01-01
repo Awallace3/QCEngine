@@ -73,3 +73,7 @@ day apart, so they cannot say whether the fix costs time. `ab.sbatch` alternates
 25 dimers in order per block, each block a new process. Measure: wall per dimer, averaged over the four blocks of each version,
 dimer 1 of each block left out. Fixed before the run: a patched/stock ratio with its 95% interval inside 0.98-1.02 means no cost that
 matters; an interval wholly above 1.02 means the fix costs time; anything else stays open.
+Result (job 17984130, 2027-01-01, one H100): ratio 1.007, 95% interval 0.998-1.016 over blocks and 1.001-1.012 over dimers. No cost
+that matters. The 8.8% between the long H100 runs is therefore not the fix.
+Result of E on the A100 80GB (17980742): 281 dimers against C's 280. GPU slope after record 20 was 0.124 MiB per record, over the 0.1
+limit; all of it is one 74 MiB step at record 42, and growth after record 42 was 0. Every other condition passed.
