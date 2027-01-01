@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict
 
@@ -12,7 +13,7 @@ import qcelemental
 from qcelemental.models.v2 import AtomicResult, BasisSet
 from qcelemental.util import deserialize, parse_version, safe_version, which, which_import
 
-from ..exceptions import InputError, RandomError, ResourceError, UnknownError
+from ..exceptions import ConvergenceError, InputError, RandomError, ResourceError, UnknownError
 from ..util import environ_context, execute, popen, temporary_directory
 from .model import ProgramHarness
 
@@ -20,6 +21,17 @@ if TYPE_CHECKING:
     from qcelemental.models.v2 import AtomicInput
 
     from ..config import TaskConfig
+
+
+@contextmanager
+def _working_directory(path: str):
+    """Same as ``contextlib.chdir``, which needs Python 3.11."""
+    original = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(original)
 
 
 class Psi4Harness(ProgramHarness):
@@ -32,6 +44,7 @@ class Psi4Harness(ProgramHarness):
         "thread_parallel": True,
         "node_parallel": False,
         "managed_memory": True,
+        "supports_in_process": True,
     }
     version_cache: Dict[str, str] = {}
 
@@ -231,7 +244,8 @@ class Psi4Harness(ProgramHarness):
                 import psi4
 
                 psi4_can_v2 = "dtype" in inspect.signature(psi4.driver.p4util.state_to_atomicinput).parameters
-                use_psiapi_mode = input_model.specification.extras.get("psiapi", False)
+                # requested by whoever runs the calculation (config) or by the calculation itself (extras)
+                use_psiapi_mode = config.in_process or input_model.specification.extras.get("psiapi", False)
 
                 # psi4 QCSchema interface before ~v1.11 only speaks qcsk.v1
                 # * note that only psiapi=True calcs need this until rearrangement affects all
@@ -250,16 +264,21 @@ class Psi4Harness(ProgramHarness):
                     psi4.set_memory(f"{config.memory}GiB", quiet=True)
                     # psi4 leaves its output and orbitals behind, which would pile up in a long-lived process. It can't
                     #   reuse them in a later call since their names are unique to each call.
-                    scratch.set_default_path(str(tmpdir))
+                    tmpdir = os.path.abspath(tmpdir)
+                    scratch.set_default_path(tmpdir)
+                    # psi4 also writes to and harvests from the working directory. With config.in_process, don't let it
+                    #   find files of an earlier calculation there. A session using extras may want its files.
+                    workdir = tmpdir if config.in_process else os.curdir
                     try:
-                        if pversion < parse_version("1.6"):  # adjust to where DDD merged
-                            # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
-                            #   session*, session could unexpectedly get its own files cleaned away.
-                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
-                        else:
-                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
-                                input_model_v1or2, postclean=False
-                            ).model_dump()
+                        with _working_directory(workdir):
+                            if pversion < parse_version("1.6"):  # adjust to where DDD merged
+                                # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
+                                #   session*, session could unexpectedly get its own files cleaned away.
+                                output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
+                            else:
+                                output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
+                                    input_model_v1or2, postclean=False
+                                ).model_dump()
                     finally:
                         scratch.set_default_path(orig_scr)
                     # success here means execution returned. output_data may yet be qcel.models.AtomicResult or qcel.models.FailedOperation
@@ -318,6 +337,9 @@ class Psi4Harness(ProgramHarness):
                 raise InputError(error_message)
             elif "RHF reference is only for singlets" in error_message:
                 raise InputError(error_message)
+            elif config.in_process and error_type.endswith("ConvergenceError"):
+                # Tells whoever keeps this process that there's nothing wrong with it
+                raise ConvergenceError(error_message)
             else:
                 raise UnknownError(error_message)
 
