@@ -1,4 +1,5 @@
 import abc
+import json
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple, Union
 
@@ -26,6 +27,8 @@ class ProgramHarness(BaseModel, abc.ABC):
     node_parallel: bool
     managed_memory: bool
     extras: Optional[Dict[str, Any]] = None
+    default_batch_size: int = 1
+    """Recommended number of inputs for `compute_batch` to take at once. The default opts out of native batching."""
 
     model_config = ConfigDict(
         frozen=True,
@@ -49,6 +52,32 @@ class ProgramHarness(BaseModel, abc.ABC):
                     qcng.compute() method and either raised or packaged as a FailedOperation object.
         """
         pass
+
+    def compute_batch(
+        self, inputs: List["AtomicInput"], config: TaskConfig
+    ) -> List[Union["AtomicResult", "FailedOperation", Exception]]:
+        """Optional method to compute several inputs together, called by qcng.compute_batch()
+
+        To opt in, implement this method and set ``default_batch_size`` above 1. How the inputs are run is up to the
+        harness, e.g., vectorized or in sequence with shared setup, so long as it stays within ``config``.
+
+        Note:
+            * ``inputs`` has at least 2 members, all with the same :meth:`batch_key` and ``config``. There are at most
+              ``default_batch_size`` unless the caller asks for more. Split them here if there is a hard limit.
+            * Return one entry per input, in order. Each entry may be anything that :meth:`compute` could return or,
+              rather than raise, an exception instance. Results must have the ``input_data`` they were computed from.
+            * Return an exception for a member that is found to be at fault, so that the user learns which it is. Raise
+              only if that isn't known. A returned ``RandomError`` retries that member alone. A raised ``RandomError``
+              retries the whole batch. A failed batch falls back to individual :meth:`compute` calls.
+        """
+        raise NotImplementedError(f"compute_batch is not implemented for {self.name}.")
+
+    def batch_key(self, input_data: "AtomicInput") -> Optional[str]:
+        """Label for inputs that :meth:`compute_batch` can take together, or None to run an input on its own.
+
+        By default, inputs must have identical specifications. Override to relax or tighten this.
+        """
+        return json.dumps(input_data.specification.model_dump(mode="json"), sort_keys=True)
 
     @staticmethod
     @abc.abstractmethod

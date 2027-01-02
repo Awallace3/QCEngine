@@ -203,6 +203,7 @@ def handle_output_metadata(
     # Fill out provenance datadata
     provenance_augments = get_provenance_augments()
     provenance_augments["wall_time"] = metadata["wall_time"]
+    provenance_augments.update(metadata.get("provenance", {}))
     if "provenance" in output_fusion:
         output_fusion["provenance"].update(provenance_augments)
     else:

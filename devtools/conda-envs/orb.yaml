@@ -20,6 +20,8 @@ dependencies:
     # orb pins dm-tree==0.1.8, whose newest wheel is cp312; python >3.12 has no
     # binary and falls back to a bazel source build
     - orb-models
+    # orb-models 0.7.0 uses torch.jit.script, which torch 2.16 removed
+    - torch<2.16
 
     # Testing
     - pytest

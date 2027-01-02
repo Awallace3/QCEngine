@@ -24,6 +24,7 @@ from .openmm import OpenMMHarness
 from .orb import ORBHarness
 from .psi4 import Psi4Harness
 from .qchem import QChemHarness
+from .qcmlforge import QCMLForgeHarness
 from .qcore import EntosHarness, QcoreHarness
 from .rdkit import RDKitHarness
 from .terachem import TeraChemHarness
@@ -133,6 +134,7 @@ register_program(TorchANIHarness())
 register_program(MACEHarness())
 register_program(AIMNET2Harness())
 register_program(ORBHarness())
+register_program(QCMLForgeHarness())
 
 # Molecular Mechanics
 register_program(RDKitHarness())

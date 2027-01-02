@@ -1,0 +1,27 @@
+name: test
+channels:
+  - conda-forge
+dependencies:
+    # keep the scientific stack on the pip side: conda's llvm-openmp and the libomp
+    # bundled in the torch wheels collide at import time (fatal on macOS)
+  - python >=3.12
+  - pip
+  - pip:
+    # Core
+    - pyyaml
+    - py-cpuinfo
+    - psutil
+    - qcelemental>=0.50.4,<0.70.0
+    - pydantic>=2.11
+    - pydantic-settings
+    - msgpack
+    - packaging
+
+    # TODO: use a release once there is one newer than 0.1.0
+    - qcmlforge @ git+https://github.com/Awallace3/QCMLForge.git@65d7a72019ba50d1f445ed284068b166083f870a
+    - qcmanybody
+
+    # Testing
+    - pytest
+    - pytest-cov
+    - codecov
