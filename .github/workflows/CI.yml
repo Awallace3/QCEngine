@@ -166,6 +166,12 @@ jobs:
             runs-on: ubuntu-latest
             pytest: ""
 
+          - conda-env: qcmlforge
+            python-version: "3.12"
+            label: QCMLForge
+            runs-on: ubuntu-latest
+            pytest: ""
+
           #- conda-env: opt-disp-cf
           #  python-version: 3.12
           #  label: QCSk-next
@@ -207,6 +213,11 @@ jobs:
       if: matrix.cfg.label == 'QCore'
       run: |
         qcore --accept-license
+
+    - name: Special Config - QCMLForge weights
+      if: matrix.cfg.label == 'QCMLForge'
+      run: |
+        echo "QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1" >> "${GITHUB_ENV}"
 
 
 #docker.io/mtzgroup/terachem:latest
