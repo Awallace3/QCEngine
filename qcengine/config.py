@@ -160,6 +160,11 @@ class TaskConfig(BaseSettings):
     use_mpiexec: bool = False  # Whether it is necessary to use MPI to run an executable
     cores_per_rank: int = Field(1, description="Number of cores per MPI rank")
     scratch_messy: bool = Field(False, description="Leave scratch directory and contents on disk after completion.")
+    in_process: bool = Field(
+        False,
+        description="Run the program inside the calling process, so that it stays loaded for later calls. Only "
+        "harnesses with ``supports_in_process`` follow this. Others run as usual.",
+    )
 
     model_config = SettingsConfigDict(
         extra="forbid",

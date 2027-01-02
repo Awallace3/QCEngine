@@ -12,7 +12,7 @@ import qcelemental
 from qcelemental.models.v2 import AtomicResult, BasisSet
 from qcelemental.util import deserialize, parse_version, safe_version, which, which_import
 
-from ..exceptions import InputError, RandomError, ResourceError, UnknownError
+from ..exceptions import ConvergenceError, InputError, RandomError, ResourceError, UnknownError
 from ..util import environ_context, execute, popen, temporary_directory
 from .model import ProgramHarness
 
@@ -32,6 +32,7 @@ class Psi4Harness(ProgramHarness):
         "thread_parallel": True,
         "node_parallel": False,
         "managed_memory": True,
+        "supports_in_process": True,
     }
     version_cache: Dict[str, str] = {}
 
@@ -231,7 +232,7 @@ class Psi4Harness(ProgramHarness):
                 import psi4
 
                 psi4_can_v2 = "dtype" in inspect.signature(psi4.driver.p4util.state_to_atomicinput).parameters
-                use_psiapi_mode = input_model.specification.extras.get("psiapi", False)
+                use_psiapi_mode = config.in_process or input_model.specification.extras.get("psiapi", False)
 
                 # psi4 QCSchema interface before ~v1.11 only speaks qcsk.v1
                 # * note that only psiapi=True calcs need this until rearrangement affects all
@@ -246,12 +247,18 @@ class Psi4Harness(ProgramHarness):
 
                     scratch = psi4.core.IOManager.shared_object()
                     orig_scr = scratch.get_default_path()
+                    orig_dir = os.getcwd()
                     psi4.core.set_num_threads(config.ncores, quiet=True)
                     psi4.set_memory(f"{config.memory}GiB", quiet=True)
                     # psi4 leaves its output and orbitals behind, which would pile up in a long-lived process. It can't
                     #   reuse them in a later call since their names are unique to each call.
-                    scratch.set_default_path(str(tmpdir))
+                    tmpdir = os.path.abspath(tmpdir)
+                    scratch.set_default_path(tmpdir)
+                    # psi4 also writes to and harvests from the working directory. Don't let it find files of an earlier
+                    #   calculation there. A session using extras may want its files.
                     try:
+                        if config.in_process:
+                            os.chdir(tmpdir)
                         if pversion < parse_version("1.6"):  # adjust to where DDD merged
                             # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
                             #   session*, session could unexpectedly get its own files cleaned away.
@@ -261,6 +268,7 @@ class Psi4Harness(ProgramHarness):
                                 input_model_v1or2, postclean=False
                             ).model_dump()
                     finally:
+                        os.chdir(orig_dir)
                         scratch.set_default_path(orig_scr)
                     # success here means execution returned. output_data may yet be qcel.models.AtomicResult or qcel.models.FailedOperation
                     success = True
@@ -318,6 +326,9 @@ class Psi4Harness(ProgramHarness):
                 raise InputError(error_message)
             elif "RHF reference is only for singlets" in error_message:
                 raise InputError(error_message)
+            elif config.in_process and error_type.endswith("ConvergenceError"):
+                # Tells whoever keeps this process that there's nothing wrong with it
+                raise ConvergenceError(error_message)
             else:
                 raise UnknownError(error_message)
 

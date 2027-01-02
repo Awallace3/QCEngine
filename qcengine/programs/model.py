@@ -29,6 +29,8 @@ class ProgramHarness(BaseModel, abc.ABC):
     extras: Optional[Dict[str, Any]] = None
     default_batch_size: int = 1
     """Recommended number of inputs for `compute_batch` to take at once. The default opts out of native batching."""
+    supports_in_process: bool = False
+    """Whether :attr:`TaskConfig.in_process` makes this harness run its program inside the calling process."""
 
     model_config = ConfigDict(
         frozen=True,

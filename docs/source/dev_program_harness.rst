@@ -92,6 +92,10 @@ This guide is a coarse path through adding a new program harness.
    Inputs arrive together if ``def batch_key`` gives them the same label, by
    default if their specifications are identical. See the ORB harness for an example.
 
+#. If your code can also be called from Python and is slow to start, consider setting ``supports_in_process``
+   in ``_defaults`` and following ``config.in_process`` in ``def compute``. Calculations then run one after another in the
+   same process, so none may see options, results or files of an earlier one. See the Psi4 harness for an example.
+
 #. If your code is available as a visible binary (e.g., pip, conda,
    docker download with no or trivial build), create a testing lane by
    adding to ``devtools/conda-envs/`` and ``.github/workflows/CI.yml``.

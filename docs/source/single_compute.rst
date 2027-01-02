@@ -81,6 +81,25 @@ tries its members individually. Later batches still use the requested size, so l
 Successful retries record the batch error in ``provenance.batch_error``. Failed retries keep their own error
 and the batch details in ``error.extras["batch"]``. See :func:`~qcengine.compute_batch` for retry and reporting rules.
 
+Keeping a Program Loaded
+------------------------
+
+Starting Psi4 takes several seconds, often longer than a small calculation. With ``in_process``, QCEngine runs Psi4 inside
+the calling process, so it is loaded only once:
+
+.. code:: python
+
+    >>> rets = qcng.compute_batch(inputs, "psi4", task_config={"in_process": True, "memory": 8, "ncores": 4})
+
+The inputs run one after another, each as it would by itself: specifications can differ, one failure does not affect the
+others, and every input gets its own scratch and working directory. Single calls to ``compute`` accept it, too.
+
+- If Psi4 crashes, it takes the calling process with it. Use a separate process if that matters.
+- Memory that Psi4 does not release adds up. Restart the process now and then if you see it grow.
+- Psi4 settings of the calling session, such as options and memory, are replaced.
+- Failed SCF convergence is reported as a ``convergence_error`` instead of an ``unknown_error``.
+- Programs other than Psi4 ignore it.
+
 Results
 -------
 
