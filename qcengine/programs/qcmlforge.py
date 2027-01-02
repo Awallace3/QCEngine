@@ -2,13 +2,13 @@ import contextlib
 import importlib.metadata
 import os
 import sys
-from typing import TYPE_CHECKING, Any, ClassVar, Dict
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Union
 
 import numpy as np
 from qcelemental.models.v2 import AtomicResult, Molecule, Provenance
 from qcelemental.util import safe_version, which_import
 
-from qcengine.exceptions import InputError, ResourceError
+from qcengine.exceptions import InputError, ResourceError, UnknownError
 from qcengine.programs.model import ProgramHarness
 from qcengine.units import ureg
 
@@ -19,9 +19,9 @@ if TYPE_CHECKING:
 
 
 class QCMLForgeHarness(ProgramHarness):
-    """A harness to run AP-Net intermolecular models from QCMLForge <https://github.com/Awallace3/QCMLForge>
+    """Run QCMLForge <https://github.com/Awallace3/QCMLForge> models on one or more molecules.
 
-    As for SAPT in Psi4, one energy calculation on a dimer returns its **interaction** energy, not a total energy.
+    As for SAPT in Psi4, one AP-Net calculation on a dimer returns its **interaction** energy, not a total energy.
     The molecule needs two closed-shell fragments, and the monomers are not calculated separately, so do not run these
     methods through QCManyBody. ``model.method`` is one of:
 
@@ -44,10 +44,12 @@ class QCMLForgeHarness(ProgramHarness):
         Experimental. Unlike the methods above, returns the absolute energy or gradient of any closed-shell molecule.
 
         Keyword ``group`` (str): training level of theory. See ``apnet_pt.ff6_dh.GROUPS``.
+        ``dtype`` is ``float32`` (training precision, mixed) or ``float64`` (recommended for energy differences).
+        ``device`` is ``cpu`` (default) or ``cuda``. Only FF6-DH is suitable for QCManyBody subset energies.
 
     Ghost atoms never reach a model. Their gradient is zero.
 
-    Weights download from Hugging Face on first use if ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1``. Runs on CPU.
+    Weights download from Hugging Face on first use if ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1``.
     """
 
     _CACHE = {}
@@ -59,6 +61,7 @@ class QCMLForgeHarness(ProgramHarness):
         "thread_parallel": False,
         "node_parallel": False,
         "managed_memory": False,
+        "default_batch_size": 8,
     }
 
     version_cache: Dict[str, str] = {}
@@ -107,15 +110,27 @@ class QCMLForgeHarness(ProgramHarness):
             ]
         return self._CACHE[key]
 
-    def load_ff6_dh(self):
-        if "ff6-dh" not in self._CACHE:
+    def load_ff6_dh(self, dtype: str = "float32", device: str = "cpu"):
+        import torch
+
+        if dtype not in ("float32", "float64"):
+            raise InputError("QCMLForge ff6-dh dtype must be 'float32' or 'float64'.")
+        if device not in ("cpu", "cuda"):
+            raise InputError("QCMLForge ff6-dh device must be 'cpu' or 'cuda'.")
+        if device == "cuda":
+            if not torch.cuda.is_available():
+                raise ResourceError("QCMLForge ff6-dh requested CUDA, but CUDA is not available.")
+            device = f"cuda:{torch.cuda.current_device()}"
+
+        key = ("ff6-dh", dtype, device)
+        if key not in self._CACHE:
             from apnet_pt.ff6_dh import FF6DH
 
             try:
-                self._CACHE["ff6-dh"] = FF6DH.from_pretrained()
-            except RuntimeError as e:
+                self._CACHE[key] = FF6DH.from_pretrained(dtype=getattr(torch, dtype)).to(device)
+            except (RuntimeError, ValueError) as e:
                 raise ResourceError(str(e)) from e
-        return self._CACHE["ff6-dh"]
+        return self._CACHE[key]
 
     @staticmethod
     def _dimer(mol: Molecule) -> Molecule:
@@ -156,10 +171,14 @@ class QCMLForgeHarness(ProgramHarness):
             fix_orientation=True,
         )
 
-    def _apnet2(self, mol: Molecule, driver: str, weights: str = "qcmlforge") -> Dict[str, Any]:
-        dimer = self._dimer(mol)
-        members = [model.predict_qcel_mols([dimer])[0] for model in self.load_apnet2(weights)]
-        elst, exch, ind, disp = np.mean(members, axis=0) * ureg.conversion_factor("kcal/mol", "hartree")
+    def _apnet2(self, dimers: List[Molecule], driver: str, weights: str = "qcmlforge"):
+        members = [model.predict_qcel_mols(dimers, batch_size=len(dimers)) for model in self.load_apnet2(weights)]
+        components = np.mean(members, axis=0) * ureg.conversion_factor("kcal/mol", "hartree")
+        return [self._sapt_result(row, weights) for row in components]
+
+    @staticmethod
+    def _sapt_result(components, weights):
+        elst, exch, ind, disp = components
         total = float(elst + exch + ind + disp)
         qcvars = {
             "SAPT ELST ENERGY": float(elst),
@@ -171,64 +190,88 @@ class QCMLForgeHarness(ProgramHarness):
         }
         return {"energy": total, "extras": {"qcvars": qcvars, "qcmlforge": {"weights": weights}}}
 
-    def _dapnet2(self, mol: Molecule, driver: str, m1: str = None) -> Dict[str, Any]:
+    def _dapnet2(self, dimers: List[Molecule], driver: str, m1: str = None):
         from apnet_pt.pretrained_models import dapnet2_levels_of_theory_pretrained, dapnet2_model_predict
 
         levels = dapnet2_levels_of_theory_pretrained()
         if m1 not in levels:
             raise InputError(f"QCMLForge dapnet2 needs keyword 'm1' from {levels}, not {m1!r}.")
         m2 = "CCSD(T)/CBS/CP"
-        dimer = self._dimer(mol)
         try:
-            energy = dapnet2_model_predict([dimer], m1, m2, compile=False, use_GPU=False)[0]
+            energies = dapnet2_model_predict(dimers, m1, m2, compile=False, use_GPU=False, batch_size=len(dimers))
         except RuntimeError as e:
             raise ResourceError(str(e)) from e
-        energy = float(energy * ureg.conversion_factor("kcal/mol", "hartree"))
-        return {"energy": energy, "extras": {"qcmlforge": {"m1": m1, "m2": m2}}}
+        factor = ureg.conversion_factor("kcal/mol", "hartree")
+        return [{"energy": float(e * factor), "extras": {"qcmlforge": {"m1": m1, "m2": m2}}} for e in energies]
 
-    def _ff6_dh(self, mol: Molecule, driver: str, group: str = "omol25|wb97m-v/def2-tzvpd") -> Dict[str, Any]:
+    def _ff6_dh(
+        self,
+        mols: List[Molecule],
+        driver: str,
+        group: str = "omol25|wb97m-v/def2-tzvpd",
+        dtype: str = "float32",
+        device: str = "cpu",
+    ):
         import torch
         from apnet_pt.ff6_dh import pack
 
-        model = self.load_ff6_dh()
-        # charge and multiplicity already describe the real atoms only
-        real = mol.real
+        model = self.load_ff6_dh(dtype, device)
+        target = next(model.parameters()).device
+        # One count per structure (not per fragment) selects the total-energy head.
+        counts = [int(m.real.sum()) for m in mols]
+        xyz = np.concatenate([m.geometry[m.real] for m in mols]) * ureg.conversion_factor("bohr", "angstrom")
         try:
             batch = pack(
-                mol.atomic_numbers[real],
-                mol.geometry[real] * ureg.conversion_factor("bohr", "angstrom"),
-                counts=[int(real.sum())],
-                charges=[mol.molecular_charge],
-                multiplicity=mol.molecular_multiplicity,
+                np.concatenate([m.atomic_numbers[m.real] for m in mols]),
+                torch.as_tensor(xyz, dtype=torch.float64, device=target),
+                counts=counts,
+                charges=[m.molecular_charge for m in mols],
                 group=group,
             )
             if driver == "gradient":
-                energy, forces = model.energy_forces(batch)
+                energies, forces = model.energy_forces(batch)
+                gradients = -forces.cpu().numpy() * ureg.conversion_factor("eV/angstrom", "hartree/bohr")
             else:
                 with torch.no_grad():
-                    energy = model(batch, absolute=True)
+                    energies = model(batch, absolute=True)
+        except torch.cuda.OutOfMemoryError as e:
+            raise ResourceError(f"QCMLForge ff6-dh ran out of memory for {len(mols)} structures: {e}") from None
         except ValueError as e:  # unsupported element, charge, multiplicity or group
             raise InputError(f"QCMLForge ff6-dh: {e}") from e
 
-        ret = {
-            "energy": energy.item() * ureg.conversion_factor("eV", "hartree"),
-            "extras": {"qcmlforge": {"group": group}},
-        }
-        if driver == "gradient":
-            ret["gradient"] = np.zeros_like(mol.geometry)
-            ret["gradient"][real] = -forces.numpy() * ureg.conversion_factor("eV/angstrom", "hartree/bohr")
-        return ret
+        outputs = []
+        start = 0
+        for mol, count, energy in zip(mols, counts, energies.tolist(), strict=True):
+            ret = {
+                "energy": energy * ureg.conversion_factor("eV", "hartree"),
+                "extras": {"qcmlforge": {"group": group, "dtype": dtype, "device": str(target)}},
+            }
+            if driver == "gradient":
+                ret["gradient"] = np.zeros_like(mol.geometry)
+                ret["gradient"][mol.real] = gradients[start : start + count]
+                start += count
+            outputs.append(ret)
+        return outputs
 
     def compute(self, input_data: "AtomicInput", config: "TaskConfig"):
+        result = self.compute_batch([input_data], config)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def compute_batch(
+        self, inputs: List["AtomicInput"], config: "TaskConfig"
+    ) -> List[Union[AtomicResult, InputError, UnknownError]]:
+        """Evaluate a common specification while keeping original molecules and input order."""
         self.found(raise_error=True)
 
         # method: (function, keywords, drivers, provenance)
         methods = {
             "apnet2": (self._apnet2, {"weights"}, {"energy"}, "APNet2Model"),
             "dapnet2": (self._dapnet2, {"m1"}, {"energy"}, "dAPNet2Model"),
-            "ff6-dh": (self._ff6_dh, {"group"}, {"energy", "gradient"}, "FF6DH"),
+            "ff6-dh": (self._ff6_dh, {"group", "device", "dtype"}, {"energy", "gradient"}, "FF6DH"),
         }
-        spec = input_data.specification
+        spec = inputs[0].specification
         method = spec.model.method.lower()
         if method not in methods:
             raise InputError(f"QCMLForge method {spec.model.method} not recognized. Available: {sorted(methods)}")
@@ -240,12 +283,41 @@ class QCMLForgeHarness(ProgramHarness):
         if unknown:
             raise InputError(f"QCMLForge {method} does not support keywords {sorted(unknown)}. Available: {keywords}")
 
-        mol = input_data.molecule
-        # QCMLForge prints while loading, but QCFractal reads the result from stdout.
-        # Do not discard the text, since it can include a download prompt.
+        results = [None] * len(inputs)
+        valid = []
+        mols = []
+        # Keep bad inputs out of the model call. If the model itself rejects a batch,
+        # compute_batch's scalar recovery can still identify the offending molecule.
         with contextlib.redirect_stdout(sys.stderr):
-            ret = evaluate(mol, driver, **spec.keywords)
+            for i, item in enumerate(inputs):
+                mol = item.molecule
+                try:
+                    if not np.isfinite(mol.geometry[mol.real]).all():
+                        raise InputError("QCMLForge expects finite coordinates.")
+                    if method == "ff6-dh":
+                        if mol.molecular_multiplicity != 1:
+                            raise InputError("QCMLForge ff6-dh only supports singlet structures.")
+                    else:
+                        mol = self._dimer(mol)
+                except InputError as e:
+                    results[i] = e
+                    continue
+                valid.append(i)
+                mols.append(mol)
 
+            if not valid:
+                return results
+            predictions = evaluate(mols, driver, **spec.keywords)
+
+        for i, ret in zip(valid, predictions, strict=True):
+            if not np.isfinite(ret["energy"]) or not np.isfinite(ret[driver]).all():
+                results[i] = UnknownError(f"QCMLForge {method} returned a non-finite prediction.")
+            else:
+                results[i] = self._build_result(inputs[i], driver, routine, ret)
+        return results
+
+    def _build_result(self, input_data, driver, routine, ret):
+        mol = input_data.molecule
         properties = {"return_energy": ret["energy"], "calcinfo_natom": len(mol.symbols)}
         if driver == "gradient":
             properties["return_gradient"] = ret["gradient"]

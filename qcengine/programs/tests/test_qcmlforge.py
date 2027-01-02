@@ -299,6 +299,156 @@ def test_qcmlforge_model_reuse():
     harness = qcng.get_program("qcmlforge")
     assert harness.load_apnet2("qcmlforge") is harness.load_apnet2("qcmlforge")
     assert harness.load_ff6_dh() is harness.load_ff6_dh()
+    assert harness.load_ff6_dh("float64") is not harness.load_ff6_dh()
+    assert harness.load_ff6_dh("float64") is harness.load_ff6_dh("float64", "cpu")
+
+
+@uusing("qcmlforge")
+@pytest.mark.parametrize("method, keywords", [("apnet2", {}), ("dapnet2", {"m1": "HF/aug-cc-pVDZ/CP"})])
+def test_qcmlforge_batch_dimers(method, keywords):
+    """Both interaction models accept a list of dimers, not isolated monomers."""
+    models = qcel.models.v2
+    dimers = [models.Molecule.from_data(s) for s in (WATER_CHLORIDE, WATER_DIMER_REF)]
+    inputs = [_input(models, "as_v2", m, method=method, keywords=keywords) for m in dimers]
+    inputs.insert(1, _input(models, "as_v2", dimers[0].get_fragment(0), method=method, keywords=keywords))
+    first, bad, last = qcng.compute_batch(inputs, "qcmlforge")
+    assert not bad.success and "two fragments" in bad.error.error_message
+    for mol, result in zip(dimers, [first, last]):
+        assert result.provenance.batch_size == 3
+        assert result.molecule == mol
+        scalar = _compute(mol, method, **keywords)
+        assert result.return_result == pytest.approx(scalar.return_result, abs=1e-7)
+        if method == "apnet2":
+            assert result.extras["qcvars"] == pytest.approx(scalar.extras["qcvars"], abs=1e-7)
+
+
+@uusing("qcmlforge")
+@pytest.mark.parametrize("driver", ["energy", "gradient"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_qcmlforge_batch_ff6dh(driver, dtype, capfd):
+    """One forward pass, including different real atom counts, charged fragments and ghosts."""
+    from apnet_pt.ff6_dh import pack
+
+    models = qcel.models.v2
+    water = models.Molecule.from_data(WATER_DIMER)
+    charged = models.Molecule.from_data(NACL).get_fragment(0, 1)
+    mols = [water, charged, water.get_fragment(1, 0)]
+    inputs = [_input(models, "as_v2", m, driver, "ff6-dh", {"dtype": dtype}) for m in mols]
+    model = qcng.get_program("qcmlforge").load_ff6_dh(dtype)
+    calls = []
+    hook = model.register_forward_pre_hook(lambda _, args: calls.append(args[0]["n"]))
+    try:
+        results = qcng.compute_batch(inputs, "qcmlforge", raise_error=True)
+    finally:
+        hook.remove()
+    assert calls == [3]
+    assert not capfd.readouterr().out
+    if driver == "gradient":
+        # Compare the packed forces directly: mixed-precision reductions can differ
+        # between a batch and scalar calls even when every atom is mapped correctly.
+        native = pack(
+            np.concatenate([m.atomic_numbers[m.real] for m in mols]),
+            np.vstack([m.geometry[m.real] for m in mols]) * qcng.units.ureg.conversion_factor("bohr", "angstrom"),
+            counts=[6, 1, 3],
+            charges=[0, 1, 0],
+        )
+        _, forces = model.energy_forces(native)
+        gradients = -forces.numpy() * qcng.units.ureg.conversion_factor("eV/angstrom", "hartree/bohr")
+        np.testing.assert_allclose(
+            np.vstack([r.return_result[r.molecule.real] for r in results]), gradients, rtol=0, atol=1e-10
+        )
+    energy_tol = 1e-10 if dtype == "float64" else 2e-6
+    gradient_tol = 1e-10 if dtype == "float64" else 1e-5
+    for inp, result in zip(inputs, results, strict=True):
+        scalar = qcng.compute(inp, "qcmlforge", raise_error=True)
+        assert result.provenance.batch_size == 3
+        assert result.molecule == inp.molecule
+        assert result.extras["qcmlforge"] == {"dtype": dtype, "device": "cpu", "group": OMOL}
+        assert result.properties.return_energy == pytest.approx(scalar.properties.return_energy, abs=energy_tol)
+        if driver == "gradient":
+            np.testing.assert_allclose(result.return_result, scalar.return_result, rtol=0, atol=gradient_tol)
+            assert not result.return_result[~inp.molecule.real].any()
+        else:
+            assert result.return_result == result.properties.return_energy
+
+
+@uusing("qcmlforge")
+def test_qcmlforge_batch_ff6dh_trimer():
+    """The seven real subsets of a frozen ammonia trimer must cancel in double precision."""
+    models = qcel.models.v2
+    trimer = models.Molecule.from_data(
+        """
+        0 1
+        N 2.04278704 2.04278704 2.04278704
+        H 3.57657399 2.58959857 1.12367830
+        H 1.12367830 3.57657399 2.58959857
+        H 2.58959857 1.12367830 3.57657399
+        --
+        0 1
+        N 2.80483290 7.65245284 -2.80483290
+        H 1.27104595 7.10564131 -3.72394164
+        H 3.72394164 6.11866589 -2.25802137
+        H 2.25802137 8.57156158 -1.27104595
+        --
+        0 1
+        N 7.65245284 6.89040699 2.80483290
+        H 6.11866589 7.43721852 3.72394164
+        H 8.57156158 8.42419394 2.25802137
+        H 7.10564131 5.97129825 1.27104595
+        units bohr
+        """,
+        fix_com=True,
+        fix_orientation=True,
+    )
+    subsets = [[0], [1], [2], [0, 1], [0, 2], [1, 2], [0, 1, 2]]
+    inputs = [
+        _input(models, "as_v2", trimer.get_fragment(f), method="ff6-dh", keywords={"dtype": "float64"}) for f in subsets
+    ]
+    results = qcng.compute_batch(inputs, "qcmlforge", raise_error=True)
+    assert all(r.provenance.batch_size == 7 for r in results)
+    a, b, c, ab, ac, bc, abc = [r.return_result for r in results]
+    # Independent FF6-DH E49 predictions from residuals (no absolute reference offsets), hartree.
+    assert abc - ab - ac - bc + a + b + c == pytest.approx(0.00011377920274, abs=1e-10)
+    scalar = qcng.compute_batch(inputs, "qcmlforge", max_batch_size=1, raise_error=True)
+    assert ab - a - b == pytest.approx(
+        scalar[3].return_result - scalar[0].return_result - scalar[1].return_result, abs=1e-10
+    )
+
+
+@uusing("qcmlforge")
+def test_qcmlforge_batch_ff6dh_precision_and_errors():
+    models = qcel.models.v2
+    singlet = models.Molecule.from_data(WATER_DIMER)
+    triplet = models.Molecule.from_data("0 3\nO 0 0 0")
+    inputs = [
+        _input(models, "as_v2", mol, method="ff6-dh", keywords={"dtype": dtype})
+        for mol, dtype in [(singlet, "float32"), (singlet, "float64"), (triplet, "float32"), (singlet, "float64")]
+    ]
+    results = qcng.compute_batch(inputs, "qcmlforge")
+    assert not results[2].success and "singlet" in results[2].error.error_message
+    for i in (0, 1, 3):
+        assert results[i].provenance.batch_size == 2
+        assert results[i].extras["qcmlforge"]["dtype"] == inputs[i].specification.keywords["dtype"]
+
+
+@uusing("qcmlforge")
+def test_qcmlforge_ff6dh_cuda():
+    import torch
+
+    water = qcel.models.v2.Molecule.from_data(WATER_DIMER)
+    if not torch.cuda.is_available():
+        with pytest.raises(qcng.exceptions.ResourceError, match="CUDA"):
+            _compute(water, "ff6-dh", device="cuda")
+        return
+    inputs = [
+        _input(qcel.models.v2, "as_v2", m, "gradient", "ff6-dh", {"device": "cuda", "dtype": "float64"})
+        for m in [water, water.get_fragment(0, 1)]
+    ]
+    for result in qcng.compute_batch(inputs, "qcmlforge", raise_error=True):
+        cpu = _compute(result.molecule, "ff6-dh", "gradient", dtype="float64")
+        assert result.provenance.batch_size == 2
+        assert result.extras["qcmlforge"]["device"].startswith("cuda:")
+        np.testing.assert_allclose(result.return_result, cpu.return_result, atol=1e-8, rtol=0)
 
 
 @uusing("qcmlforge")
@@ -331,7 +481,8 @@ FF = {"method": "ff6-dh"}
         pytest.param(WATER_DIMER, {"method": "dapnet2"}, "needs keyword 'm1'", id="dapnet2-no_m1"),
         pytest.param(WATER_DIMER, {"method": "dapnet2", "keywords": {"m1": "HF/sto-3g"}}, "HF/sto-3g", id="dapnet2-m1"),
         pytest.param(HE, {**FF, "driver": "hessian"}, "hessian not implemented", id="ff6dh-driver"),
-        pytest.param(HE, {**FF, "keywords": {"device": "cuda"}}, "device", id="ff6dh-keyword"),
+        pytest.param(HE, {**FF, "keywords": {"device": "bad"}}, "device", id="ff6dh-device"),
+        pytest.param(HE, {**FF, "keywords": {"dtype": "float16"}}, "dtype", id="ff6dh-dtype"),
         pytest.param(HE, {**FF, "keywords": {"group": "bad"}}, "group", id="ff6dh-group"),
         pytest.param(HE, {**FF, "keywords": {"group": OPOLY}}, "absolute energy reference", id="ff6dh-reference"),
         pytest.param("0 1\nNe 0 0 0", FF, "unsupported element", id="ff6dh-element"),

@@ -48,6 +48,8 @@ v0.53.0 / 2026-MM-DD (Unreleased)
 
 New Features
 ++++++++++++
+- QCMLForge -- Batch AP-Net2 and dAP-Net2 dimer predictions and FF6-DH total energies and gradients.
+  FF6-DH supports optional double precision and CUDA execution.
 - Add ``qcng.compute_batch`` to run many inputs in one process and return one ordered
   result or ``FailedOperation`` for each. Harnesses may opt in to receiving compatible inputs
   together through ``default_batch_size``, ``batch_key``, and ``compute_batch``. Others are run

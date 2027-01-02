@@ -81,6 +81,50 @@ tries its members individually. Later batches still use the requested size, so l
 Successful retries record the batch error in ``provenance.batch_error``. Failed retries keep their own error
 and the batch details in ``error.extras["batch"]``. See :func:`~qcengine.compute_batch` for retry and reporting rules.
 
+QCMLForge batches
+^^^^^^^^^^^^^^^^^
+
+With `QCMLForge <https://github.com/Awallace3/QCMLForge>`_ installed and its pretrained weights cached,
+use ``ff6-dh`` for total energies or gradients of closed-shell molecules. For example, evaluate a dimer
+and both monomers together, then form the interaction energy in hartree:
+
+.. code:: python
+
+    import qcengine as qcng
+    from qcelemental.models.v2 import AtomicInput, Molecule
+
+    ab = Molecule.from_data("""
+    0 1
+    O  0.00  0.00  0.0
+    H  0.96  0.00  0.0
+    H -0.24  0.93  0.0
+    --
+    0 1
+    O  2.90  0.10  0.2
+    H  3.10  1.00  0.4
+    H  3.60 -0.40  0.1
+    units angstrom
+    """)
+    spec = {
+        "driver": "energy",
+        "model": {"method": "ff6-dh"},
+        "keywords": {"dtype": "float64", "device": "cpu"},
+    }
+    inputs = [AtomicInput(molecule=m, specification=spec)
+              for m in (ab, ab.get_fragment(0), ab.get_fragment(1))]
+    dimer, a, b = qcng.compute_batch(inputs, "qcmlforge", raise_error=True)
+    interaction = dimer.return_result - a.return_result - b.return_result
+
+The harness batches up to eight matching inputs by default. Group similar sizes to limit padding.
+FF6-DH uses the OMol25 reference group, CPU and training precision (``float32`` with some double
+precision terms) by default. Use ``float64`` for weak interactions and many-body subtraction.
+Set ``device`` to ``cuda`` to use the current CUDA device. Ghosts are excluded from inference and
+receive zero gradients. The result retains the input geometry, including ghosts.
+
+``apnet2`` and ``dapnet2`` batch dimers on CPU. They return an interaction energy and an
+interaction-energy error, respectively, **not** total energies. Do not subtract monomers or use
+these two methods as QCManyBody subset energies.
+
 Results
 -------
 
