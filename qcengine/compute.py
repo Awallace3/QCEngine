@@ -265,9 +265,6 @@ def compute_batch(
     Harnesses that opt in (see :attr:`~qcengine.programs.ProgramHarness.default_batch_size`) receive compatible
     inputs together. Everything else, including every procedure, runs through :func:`compute` one input at a time.
 
-    Programs that start slowly can also stay loaded between inputs, and between calls, with the ``in_process`` field of
-    ``task_config``. This needs :attr:`~qcengine.programs.ProgramHarness.supports_in_process` (for now, only Psi4).
-
     Parameters
     ----------
     inputs

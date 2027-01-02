@@ -92,8 +92,7 @@ the calling process, so it is loaded only once:
     >>> rets = qcng.compute_batch(inputs, "psi4", task_config={"in_process": True, "memory": 8, "ncores": 4})
 
 The inputs run one after another, each as it would by itself: specifications can differ, one failure does not affect the
-others, and every input gets its own scratch and working directory. Single calls to ``compute`` accept it, too. It is a
-setting of ``task_config`` rather than of the input, because it changes where a calculation runs and not what it computes.
+others, and every input gets its own scratch and working directory. Single calls to ``compute`` accept it, too.
 
 - If Psi4 crashes, it takes the calling process with it. Use a separate process if that matters.
 - Memory that Psi4 does not release adds up. Restart the process now and then if you see it grow.

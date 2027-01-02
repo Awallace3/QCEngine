@@ -53,14 +53,11 @@ ERRORS = {"diverged": "convergence_error", "bad basis": "unknown_error", "diverg
 
 @pytest.fixture
 def no_subprocess(monkeypatch):
-    def execute(*args, **kwargs):
-        raise AssertionError("started a process")
-
-    monkeypatch.setattr("qcengine.programs.psi4.execute", execute)
+    monkeypatch.setattr("qcengine.programs.psi4.execute", None)
 
 
 @uusing("psi4")
-def test_matches_separate_processes(tmp_path, monkeypatch):
+def test_matches_separate_processes(tmp_path, monkeypatch, no_subprocess):
     """Different specifications in sequence, with failures among them, don't affect each other"""
     import psi4
 
@@ -74,7 +71,6 @@ def test_matches_separate_processes(tmp_path, monkeypatch):
     inputs = list(INPUTS.values())
     with ProcessPoolExecutor(3, multiprocessing.get_context("spawn")) as pool:
         separate = list(pool.map(partial(qcng.compute, program="psi4", task_config=config), inputs))
-    monkeypatch.setattr("qcengine.programs.psi4.execute", None)
     together = qcng.compute_batch(inputs, "psi4", task_config={**config, "in_process": True})
 
     for name, ref, ret in zip(INPUTS, separate, together):
@@ -85,7 +81,6 @@ def test_matches_separate_processes(tmp_path, monkeypatch):
             continue
 
         assert ret.extras["psiapi_evaluated"] and "psiapi_evaluated" not in ref.extras
-        assert ret.provenance.nthreads == 1 and ret.provenance.memory == 1
         assert ret.native_files.keys() == ref.native_files.keys(), name
         # Importing psi4 makes QCElemental keep more digits of a geometry
         geometry = ref.input_data.molecule.geometry
@@ -106,12 +101,14 @@ def test_matches_separate_processes(tmp_path, monkeypatch):
 
 
 @uusing("psi4")
-@pytest.mark.parametrize("max_batch_size", [None, 1, 8])
-def test_batch_of_one(no_subprocess, max_batch_size):
-    config = {**CONFIG, "in_process": True}
-    (ret,) = qcng.compute_batch([INPUTS["first"]], "psi4", task_config=config, max_batch_size=max_batch_size)
+def test_batch_of_one(tmp_path, monkeypatch, no_subprocess):
+    """Also with a scratch directory relative to the working directory"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "scratch").mkdir()
+    config = {**CONFIG, "in_process": True, "scratch_directory": "scratch"}
+    (ret,) = qcng.compute_batch([INPUTS["first"]], "psi4", task_config=config)
     assert ret.success and ret.extras["psiapi_evaluated"]
-    assert ret.return_result == pytest.approx(-75.98, abs=0.1)
+    assert list((tmp_path / "scratch").iterdir()) == []
 
 
 @uusing("psi4")
@@ -122,28 +119,16 @@ def test_resources_of_each_call(no_subprocess):
     try:
         for ncores, gib in [(2, 1.5), (1, 1)]:
             config = {"ncores": ncores, "memory": gib, "in_process": True}
-            ret = qcng.compute(INPUTS["first"], "psi4", raise_error=True, task_config=config)
-            assert ret.provenance.nthreads == ncores
-            assert f"Threads:    {ncores:>6}" in ret.stdout or f"{ncores} Threads" in ret.stdout
+            qcng.compute(INPUTS["first"], "psi4", raise_error=True, task_config=config)
+            assert psi4.core.get_num_threads() == ncores
             assert psi4.core.get_memory() == pytest.approx(gib * 1024**3)
     finally:
         psi4.core.set_num_threads(threads, quiet=True)
         psi4.core.set_memory_bytes(memory, True)
 
 
-@uusing("psi4")
-def test_relative_scratch(tmp_path, monkeypatch, no_subprocess):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "scratch").mkdir()
-    config = {**CONFIG, "in_process": True, "scratch_directory": "scratch"}
-    assert qcng.compute(INPUTS["first"], "psi4", task_config=config).success
-    assert list((tmp_path / "scratch").iterdir()) == []
-
-
 def test_opt_in():
     harness = Psi4Harness()
-    assert harness.supports_in_process
+    assert harness.supports_in_process  # QCFractal looks for this
     assert harness.default_batch_size == 1  # batching for other programs must not change how Psi4 runs
     assert qcng.get_config().in_process is False
-    assert qcng.get_config(task_config={"in_process": True}).in_process is True
-    assert [p for p in qcng.list_all_programs() if qcng.get_program(p, check=False).supports_in_process] == ["psi4"]

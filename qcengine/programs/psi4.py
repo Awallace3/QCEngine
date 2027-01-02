@@ -5,7 +5,6 @@ import inspect
 import json
 import os
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict
 
@@ -21,17 +20,6 @@ if TYPE_CHECKING:
     from qcelemental.models.v2 import AtomicInput
 
     from ..config import TaskConfig
-
-
-@contextmanager
-def _working_directory(path: str):
-    """Same as ``contextlib.chdir``, which needs Python 3.11."""
-    original = os.getcwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(original)
 
 
 class Psi4Harness(ProgramHarness):
@@ -244,7 +232,6 @@ class Psi4Harness(ProgramHarness):
                 import psi4
 
                 psi4_can_v2 = "dtype" in inspect.signature(psi4.driver.p4util.state_to_atomicinput).parameters
-                # requested by whoever runs the calculation (config) or by the calculation itself (extras)
                 use_psiapi_mode = config.in_process or input_model.specification.extras.get("psiapi", False)
 
                 # psi4 QCSchema interface before ~v1.11 only speaks qcsk.v1
@@ -260,26 +247,28 @@ class Psi4Harness(ProgramHarness):
 
                     scratch = psi4.core.IOManager.shared_object()
                     orig_scr = scratch.get_default_path()
+                    orig_dir = os.getcwd()
                     psi4.core.set_num_threads(config.ncores, quiet=True)
                     psi4.set_memory(f"{config.memory}GiB", quiet=True)
                     # psi4 leaves its output and orbitals behind, which would pile up in a long-lived process. It can't
                     #   reuse them in a later call since their names are unique to each call.
                     tmpdir = os.path.abspath(tmpdir)
                     scratch.set_default_path(tmpdir)
-                    # psi4 also writes to and harvests from the working directory. With config.in_process, don't let it
-                    #   find files of an earlier calculation there. A session using extras may want its files.
-                    workdir = tmpdir if config.in_process else os.curdir
+                    # psi4 also writes to and harvests from the working directory. Don't let it find files of an earlier
+                    #   calculation there. A session using extras may want its files.
                     try:
-                        with _working_directory(workdir):
-                            if pversion < parse_version("1.6"):  # adjust to where DDD merged
-                                # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
-                                #   session*, session could unexpectedly get its own files cleaned away.
-                                output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
-                            else:
-                                output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
-                                    input_model_v1or2, postclean=False
-                                ).model_dump()
+                        if config.in_process:
+                            os.chdir(tmpdir)
+                        if pversion < parse_version("1.6"):  # adjust to where DDD merged
+                            # slightly dangerous in that if `qcng.compute({..., psiapi=True}, "psi4")` called *from psi4
+                            #   session*, session could unexpectedly get its own files cleaned away.
+                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(input_model_v1or2).model_dump()
+                        else:
+                            output_data_v1or2 = psi4.schema_wrapper.run_qcschema(
+                                input_model_v1or2, postclean=False
+                            ).model_dump()
                     finally:
+                        os.chdir(orig_dir)
                         scratch.set_default_path(orig_scr)
                     # success here means execution returned. output_data may yet be qcel.models.AtomicResult or qcel.models.FailedOperation
                     success = True

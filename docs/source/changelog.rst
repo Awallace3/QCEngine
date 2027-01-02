@@ -52,9 +52,8 @@ New Features
   result or ``FailedOperation`` for each. Harnesses may opt in to receiving compatible inputs
   together through ``default_batch_size``, ``batch_key``, and ``compute_batch``. Others are run
   one input at a time. If a native batch fails, QCEngine retries its members individually.
-- Add ``in_process`` to ``TaskConfig`` to run a program inside the calling process, so that it stays
-  loaded for later calls of ``qcng.compute`` and ``qcng.compute_batch``. Only Psi4 supports it so far
-  (``supports_in_process`` of its harness). Off by default.
+- Add ``in_process`` to ``TaskConfig`` to keep a program loaded in the calling process between
+  calculations. Only Psi4 supports it so far. Off by default.
 
 Enhancements
 ++++++++++++
